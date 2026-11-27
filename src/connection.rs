@@ -1,4 +1,7 @@
-//! Sends and receives whole frames over one client's TCP socket.
+//! Sends and receives whole frames over one TCP socket.
+//!
+//! Both sides use it: a server reads commands and writes replies, and a
+//! client (see `client.rs`) writes commands and reads replies.
 
 use crate::frame::Frame;
 use crate::parser;
@@ -20,11 +23,11 @@ impl Connection {
         }
     }
 
-    /// Waits for the next complete frame from the client.
+    /// Waits for the next complete frame from the other side.
     ///
-    /// Returns `Ok(None)` when the client closes the connection cleanly.
-    /// If the client sends invalid RESP2, it replies with an error and
-    /// returns `Err`, so the caller closes the connection (like real Redis).
+    /// Returns `Ok(None)` when the other side closes the connection cleanly.
+    /// If it sends invalid RESP2, this returns an `InvalidData` error.
+    /// (A server answers that with an error reply first; see `server.rs`.)
     pub async fn read_frame(&mut self) -> io::Result<Option<Frame>> {
         loop {
             // First try to make a frame from the bytes we already have.
@@ -34,22 +37,19 @@ impl Connection {
                     return Ok(Some(frame));
                 }
                 Ok(None) => {} // not complete yet, read more below
-                Err(e) => {
-                    self.write_frame(&Frame::Error(format!("ERR {e}"))).await?;
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, e));
-                }
+                Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
             }
 
             let mut chunk = [0u8; 4096];
             let n = self.socket.read(&mut chunk).await?;
             if n == 0 {
-                // The client hung up.
+                // The other side hung up.
                 return if self.buffer.is_empty() {
                     Ok(None)
                 } else {
                     Err(io::Error::new(
                         io::ErrorKind::ConnectionReset,
-                        "client disconnected in the middle of a command",
+                        "connection closed in the middle of a frame",
                     ))
                 };
             }

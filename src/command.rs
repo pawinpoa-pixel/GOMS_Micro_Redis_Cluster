@@ -53,6 +53,19 @@ impl CommandError {
 }
 
 impl Command {
+    /// The one key this command works on, so a router knows where to send it.
+    /// `None` for commands with no key (PING, SELECT) or several (EXISTS).
+    pub fn key(&self) -> Option<&[u8]> {
+        match self {
+            Command::Get { key }
+            | Command::Set { key, .. }
+            | Command::Push { key, .. }
+            | Command::Lrange { key, .. }
+            | Command::Llen { key } => Some(key),
+            Command::Ping(_) | Command::Select { .. } | Command::Exists { .. } => None,
+        }
+    }
+
     pub fn from_frame(frame: Frame) -> Result<Command, CommandError> {
         let words = into_words(frame)?;
         let Some((name, args)) = words.split_first() else {
@@ -377,5 +390,26 @@ mod tests {
     #[test]
     fn rejects_unknown_command() {
         assert_eq!(parse(&["FLY", "away"]), error("ERR unknown command 'FLY'"));
+    }
+
+    #[test]
+    fn single_key_commands_name_their_key() {
+        for words in [
+            &["GET", "k"][..],
+            &["SET", "k", "v"],
+            &["RPUSH", "k", "a"],
+            &["LPUSH", "k", "a"],
+            &["LRANGE", "k", "0", "-1"],
+            &["LLEN", "k"],
+        ] {
+            assert_eq!(parse(words).unwrap().key(), Some(&b"k"[..]), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn other_commands_have_no_single_key() {
+        for words in [&["PING"][..], &["SELECT", "0"], &["EXISTS", "a", "b"]] {
+            assert_eq!(parse(words).unwrap().key(), None, "{words:?}");
+        }
     }
 }
