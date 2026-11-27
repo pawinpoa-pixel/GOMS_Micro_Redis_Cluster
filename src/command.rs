@@ -148,7 +148,9 @@ fn integer(word: &[u8]) -> Result<i64, CommandError> {
 }
 
 fn wrong_number_of_args(name: &str) -> CommandError {
-    CommandError(format!("ERR wrong number of arguments for '{name}' command"))
+    CommandError(format!(
+        "ERR wrong number of arguments for '{name}' command"
+    ))
 }
 
 #[cfg(test)]
@@ -330,8 +332,14 @@ mod tests {
 
     #[test]
     fn blocking_pops_are_gone() {
-        assert_eq!(parse(&["BLPOP", "q", "0"]), error("ERR unknown command 'BLPOP'"));
-        assert_eq!(parse(&["brpop", "q", "0"]), error("ERR unknown command 'brpop'"));
+        assert_eq!(
+            parse(&["BLPOP", "q", "0"]),
+            error("ERR unknown command 'BLPOP'")
+        );
+        assert_eq!(
+            parse(&["brpop", "q", "0"]),
+            error("ERR unknown command 'brpop'")
+        );
     }
 
     #[test]

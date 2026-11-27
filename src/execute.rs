@@ -96,7 +96,10 @@ mod tests {
 
     #[test]
     fn ping_replies_pong() {
-        assert_eq!(execute(Command::Ping(None), &Db::new()), Frame::Simple("PONG".into()));
+        assert_eq!(
+            execute(Command::Ping(None), &Db::new()),
+            Frame::Simple("PONG".into())
+        );
     }
 
     #[test]
@@ -139,7 +142,10 @@ mod tests {
     fn lrange_replies_with_an_array_of_items() {
         let db = Db::new();
         execute(rpush("q", &["a", "b", "c"]), &db);
-        assert_eq!(execute(lrange("q", 0, -1), &db), bulk_array(&["a", "b", "c"]));
+        assert_eq!(
+            execute(lrange("q", 0, -1), &db),
+            bulk_array(&["a", "b", "c"])
+        );
         assert_eq!(execute(lrange("q", 1, 1), &db), bulk_array(&["b"]));
         assert_eq!(execute(lrange("missing", 0, -1), &db), bulk_array(&[]));
     }
@@ -148,8 +154,14 @@ mod tests {
     fn llen_replies_with_the_length() {
         let db = Db::new();
         execute(rpush("q", &["a", "b"]), &db);
-        assert_eq!(execute(Command::Llen { key: bytes("q") }, &db), Frame::Integer(2));
-        assert_eq!(execute(Command::Llen { key: bytes("none") }, &db), Frame::Integer(0));
+        assert_eq!(
+            execute(Command::Llen { key: bytes("q") }, &db),
+            Frame::Integer(2)
+        );
+        assert_eq!(
+            execute(Command::Llen { key: bytes("none") }, &db),
+            Frame::Integer(0)
+        );
     }
 
     #[test]
@@ -161,7 +173,10 @@ mod tests {
         assert_eq!(execute(get("q"), &db), wrong_type());
         assert_eq!(execute(rpush("name", &["a"]), &db), wrong_type());
         assert_eq!(execute(lrange("name", 0, -1), &db), wrong_type());
-        assert_eq!(execute(Command::Llen { key: bytes("name") }, &db), wrong_type());
+        assert_eq!(
+            execute(Command::Llen { key: bytes("name") }, &db),
+            wrong_type()
+        );
     }
 
     #[test]

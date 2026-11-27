@@ -67,7 +67,10 @@ mod tests {
         let command = Frame::Array(words.iter().map(|w| bulk(w)).collect());
         client.write_frame(&command).await.unwrap();
         let reply = tokio::time::timeout(Duration::from_secs(10), client.read_frame()).await;
-        reply.expect("no reply in time").unwrap().expect("connection closed")
+        reply
+            .expect("no reply in time")
+            .unwrap()
+            .expect("connection closed")
     }
 
     fn bulk(text: &str) -> Frame {
@@ -77,23 +80,41 @@ mod tests {
     #[tokio::test]
     async fn basic_commands_over_tcp() {
         let mut client = connect(start_server().await).await;
-        assert_eq!(call(&mut client, &["PING"]).await, Frame::Simple("PONG".into()));
-        assert_eq!(call(&mut client, &["SET", "name", "Ada"]).await, Frame::Simple("OK".into()));
+        assert_eq!(
+            call(&mut client, &["PING"]).await,
+            Frame::Simple("PONG".into())
+        );
+        assert_eq!(
+            call(&mut client, &["SET", "name", "Ada"]).await,
+            Frame::Simple("OK".into())
+        );
         assert_eq!(call(&mut client, &["GET", "name"]).await, bulk("Ada"));
-        assert_eq!(call(&mut client, &["EXISTS", "name", "nobody"]).await, Frame::Integer(1));
+        assert_eq!(
+            call(&mut client, &["EXISTS", "name", "nobody"]).await,
+            Frame::Integer(1)
+        );
         // A bad command gets an error, but the connection stays open.
         assert_eq!(
             call(&mut client, &["FLY"]).await,
             Frame::Error("ERR unknown command 'FLY'".into())
         );
-        assert_eq!(call(&mut client, &["PING"]).await, Frame::Simple("PONG".into()));
+        assert_eq!(
+            call(&mut client, &["PING"]).await,
+            Frame::Simple("PONG".into())
+        );
     }
 
     #[tokio::test]
     async fn lists_over_tcp() {
         let mut client = connect(start_server().await).await;
-        assert_eq!(call(&mut client, &["RPUSH", "q", "b", "c"]).await, Frame::Integer(2));
-        assert_eq!(call(&mut client, &["LPUSH", "q", "a"]).await, Frame::Integer(3));
+        assert_eq!(
+            call(&mut client, &["RPUSH", "q", "b", "c"]).await,
+            Frame::Integer(2)
+        );
+        assert_eq!(
+            call(&mut client, &["LPUSH", "q", "a"]).await,
+            Frame::Integer(3)
+        );
         assert_eq!(call(&mut client, &["LLEN", "q"]).await, Frame::Integer(3));
         assert_eq!(
             call(&mut client, &["LRANGE", "q", "0", "-1"]).await,
@@ -106,7 +127,10 @@ mod tests {
         let address = start_server().await;
         let (mut first, mut second) = (connect(address).await, connect(address).await);
         call(&mut first, &["SET", "name", "Ada"]).await;
-        assert_eq!(call(&mut second, &["SELECT", "0"]).await, Frame::Simple("OK".into()));
+        assert_eq!(
+            call(&mut second, &["SELECT", "0"]).await,
+            Frame::Simple("OK".into())
+        );
         assert_eq!(call(&mut second, &["GET", "name"]).await, bulk("Ada"));
     }
 

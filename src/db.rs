@@ -91,8 +91,16 @@ impl Db {
         };
 
         let len = list.len() as i64;
-        let start = if start < 0 { (len + start).max(0) } else { start };
-        let stop = if stop < 0 { len + stop } else { stop.min(len - 1) };
+        let start = if start < 0 {
+            (len + start).max(0)
+        } else {
+            start
+        };
+        let stop = if stop < 0 {
+            len + stop
+        } else {
+            stop.min(len - 1)
+        };
         if start > stop || start >= len {
             return Ok(Vec::new());
         }
@@ -132,8 +140,12 @@ mod tests {
     /// A database holding the list `q` = [a, b, c, d, e].
     fn with_list() -> Db {
         let db = Db::new();
-        db.push(b"q".to_vec(), words(&["a", "b", "c", "d", "e"]), Side::Right)
-            .unwrap();
+        db.push(
+            b"q".to_vec(),
+            words(&["a", "b", "c", "d", "e"]),
+            Side::Right,
+        )
+        .unwrap();
         db
     }
 
@@ -160,7 +172,10 @@ mod tests {
     #[test]
     fn rpush_adds_to_the_back_and_returns_the_length() {
         let db = Db::new();
-        assert_eq!(db.push(b"q".to_vec(), words(&["a", "b"]), Side::Right), Ok(2));
+        assert_eq!(
+            db.push(b"q".to_vec(), words(&["a", "b"]), Side::Right),
+            Ok(2)
+        );
         assert_eq!(db.push(b"q".to_vec(), words(&["c"]), Side::Right), Ok(3));
         assert_eq!(db.range(b"q", 0, -1), Ok(words(&["a", "b", "c"])));
     }
@@ -169,7 +184,10 @@ mod tests {
     fn lpush_adds_to_the_front_one_by_one() {
         let db = Db::new();
         db.push(b"q".to_vec(), words(&["x"]), Side::Right).unwrap();
-        assert_eq!(db.push(b"q".to_vec(), words(&["a", "b", "c"]), Side::Left), Ok(4));
+        assert_eq!(
+            db.push(b"q".to_vec(), words(&["a", "b", "c"]), Side::Left),
+            Ok(4)
+        );
         assert_eq!(db.range(b"q", 0, -1), Ok(words(&["c", "b", "a", "x"])));
     }
 
@@ -177,7 +195,10 @@ mod tests {
     fn push_onto_a_string_is_wrong_type_and_changes_nothing() {
         let db = Db::new();
         db.set(b"name".to_vec(), b"Ada".to_vec());
-        assert_eq!(db.push(b"name".to_vec(), words(&["a"]), Side::Right), Err(WrongType));
+        assert_eq!(
+            db.push(b"name".to_vec(), words(&["a"]), Side::Right),
+            Err(WrongType)
+        );
         assert_eq!(db.get(b"name"), Ok(Some(b"Ada".to_vec())));
     }
 
@@ -241,7 +262,12 @@ mod tests {
         let db = with_list();
         db.set(b"a".to_vec(), b"1".to_vec());
 
-        let keys = [b"a".to_vec(), b"missing".to_vec(), b"q".to_vec(), b"a".to_vec()];
+        let keys = [
+            b"a".to_vec(),
+            b"missing".to_vec(),
+            b"q".to_vec(),
+            b"a".to_vec(),
+        ];
         assert_eq!(db.count_existing(&keys), 3);
     }
 
