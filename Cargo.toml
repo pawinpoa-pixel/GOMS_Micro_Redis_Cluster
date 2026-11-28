@@ -7,3 +7,4 @@ edition = "2024"
 tokio = { version = "1.54.1", features = ["full"] }
 clap = { version = "4.6.7", features = ["derive"] }
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+rlimit = "0.12.0"

@@ -9,6 +9,7 @@ use crate::command::Command;
 use crate::connection::Connection;
 use crate::execute;
 use crate::frame::Frame;
+use crate::net;
 use crate::ring::Ring;
 use crate::server::read_command;
 use std::collections::{BTreeMap, HashMap};
@@ -17,11 +18,10 @@ use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 
 /// Accepts clients on `listener` forever, routing their commands with `ring`.
-pub async fn run(listener: TcpListener, ring: Ring) -> io::Result<()> {
+pub async fn run(listener: TcpListener, ring: Ring) {
     let ring = Arc::new(ring);
     loop {
-        let (socket, addr) = listener.accept().await?;
-        socket.set_nodelay(true)?;
+        let (socket, addr) = net::accept(&listener).await;
 
         let ring = ring.clone();
         tokio::spawn(async move {

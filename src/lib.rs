@@ -4,6 +4,7 @@ pub mod connection;
 pub mod db;
 pub mod execute;
 pub mod frame;
+pub mod net;
 pub mod parser;
 pub mod ring;
 pub mod router;

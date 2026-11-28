@@ -2,7 +2,7 @@
 //! storage node that owns the command's key.
 
 use clap::Parser;
-use micro_redis_cluster::{ring::Ring, router};
+use micro_redis_cluster::{net, ring::Ring, router};
 use tokio::net::TcpListener;
 
 /// A Micro-Redis cluster router.
@@ -26,9 +26,11 @@ struct Args {
 async fn main() -> std::io::Result<()> {
     let args = Args::parse();
     let ring = Ring::new(&args.nodes, args.vnodes);
+    net::raise_open_file_limit();
 
     let listener = TcpListener::bind(&args.addr).await?;
     println!("router listening on {}", args.addr);
 
-    router::run(listener, ring).await
+    router::run(listener, ring).await;
+    Ok(())
 }

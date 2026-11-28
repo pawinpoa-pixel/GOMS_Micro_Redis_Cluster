@@ -4,15 +4,20 @@
 //! client (see `client.rs`) writes commands and reads replies.
 
 use crate::frame::Frame;
-use crate::parser;
+use crate::parser::{self, Scanner};
 use std::io;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+/// How much room to make in the buffer before each read.
+const READ_SIZE: usize = 64 * 1024;
 
 pub struct Connection {
     socket: TcpStream,
     /// Bytes received but not turned into a frame yet.
     buffer: Vec<u8>,
+    /// How far we've checked `buffer` for a complete frame.
+    scanner: Scanner,
 }
 
 impl Connection {
@@ -20,6 +25,7 @@ impl Connection {
         Self {
             socket,
             buffer: Vec::new(),
+            scanner: Scanner::default(),
         }
     }
 
@@ -30,18 +36,24 @@ impl Connection {
     /// (A server answers that with an error reply first; see `server.rs`.)
     pub async fn read_frame(&mut self) -> io::Result<Option<Frame>> {
         loop {
-            // First try to make a frame from the bytes we already have.
-            match parser::parse(&self.buffer) {
-                Ok(Some((frame, used))) => {
-                    self.buffer.drain(..used);
-                    return Ok(Some(frame));
+            // Only parse once the scanner says the whole frame is here
+            // (see `Scanner` for why).
+            if self.scanner.ready(&self.buffer) {
+                self.scanner = Scanner::default();
+                match parser::parse(&self.buffer) {
+                    Ok(Some((frame, used))) => {
+                        self.buffer.drain(..used);
+                        return Ok(Some(frame));
+                    }
+                    // Can't happen if the scanner is right, and is harmless if
+                    // it isn't: we just read more and check again from the start.
+                    Ok(None) => {}
+                    Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
                 }
-                Ok(None) => {} // not complete yet, read more below
-                Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
             }
 
-            let mut chunk = [0u8; 4096];
-            let n = self.socket.read(&mut chunk).await?;
+            self.buffer.reserve(READ_SIZE);
+            let n = self.socket.read_buf(&mut self.buffer).await?;
             if n == 0 {
                 // The other side hung up.
                 return if self.buffer.is_empty() {
@@ -53,7 +65,6 @@ impl Connection {
                     ))
                 };
             }
-            self.buffer.extend_from_slice(&chunk[..n]);
         }
     }
 

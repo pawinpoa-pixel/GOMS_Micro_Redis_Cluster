@@ -6,25 +6,26 @@ use crate::connection::Connection;
 use crate::db::Db;
 use crate::execute::execute;
 use crate::frame::Frame;
+use crate::net;
 use std::io;
 use tokio::net::{TcpListener, TcpStream};
 
 /// Accepts clients on `listener` forever.
-pub async fn run(listener: TcpListener) -> std::io::Result<()> {
+pub async fn run(listener: TcpListener) {
     // One store for the whole server, shared by every client.
     let db = Db::new();
 
     loop {
-        let (socket, addr) = listener.accept().await?;
-        println!("client connected: {addr}");
+        let (socket, addr) = net::accept(&listener).await;
 
         // One task per client, so a slow client never blocks the others.
+        // (We don't log every connect and disconnect: each router opens a
+        // connection per client, so under load that would be thousands of lines.)
         let db = db.clone();
         tokio::spawn(async move {
             if let Err(e) = handle_client(socket, db).await {
                 eprintln!("client {addr} error: {e}");
             }
-            println!("client disconnected: {addr}");
         });
     }
 }

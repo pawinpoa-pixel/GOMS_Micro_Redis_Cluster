@@ -32,6 +32,89 @@ pub fn parse(buf: &[u8]) -> Result<Option<(Frame, usize)>, ParseError> {
     }
 }
 
+/// Tells, cheaply, when a buffer that keeps growing starts with a whole frame.
+///
+/// A big reply (say LRANGE of a long list) arrives in many small reads.
+/// Calling `parse` after every read would re-read the whole buffer from the
+/// start each time, which gets slower with the square of the reply's size.
+/// The scanner remembers how far it has checked, so each byte is looked at
+/// about once; we only call `parse` when the frame is all there.
+///
+/// It only decides *when* to parse. `parse` still does all the real checking:
+/// when the scanner sees something that isn't valid RESP2, it says "ready"
+/// so that `parse` can report the error.
+#[derive(Debug, Default)]
+pub struct Scanner {
+    /// Where the next item starts. Everything before it has been checked.
+    pos: usize,
+    /// For each array we're inside of, how many items it still needs.
+    open_arrays: Vec<usize>,
+}
+
+impl Scanner {
+    /// Looks at the bytes of `buf` that weren't checked yet. Returns `true` once
+    /// `buf` starts with a complete frame (or with bytes that can't be RESP2).
+    ///
+    /// Call it with the same, growing buffer each time. After you take a frame
+    /// out of the buffer, start again with a new `Scanner`.
+    pub fn ready(&mut self, buf: &[u8]) -> bool {
+        loop {
+            let Some(line_end) = find_crlf(buf, self.pos) else {
+                return false; // the next header line hasn't fully arrived
+            };
+            let line = &buf[self.pos..line_end];
+            let after_line = line_end + 2;
+            let Some((&kind, rest)) = line.split_first() else {
+                return true; // invalid: let `parse` report it
+            };
+
+            let item_end = match (kind, number(rest)) {
+                (b'+' | b'-', _) => after_line,
+                (b':', Ok(_)) => after_line,
+                (b'$', Ok(-1)) => after_line,
+                (b'$', Ok(len)) if len >= 0 => {
+                    let end = after_line + len as usize + 2;
+                    if buf.len() < end {
+                        return false; // the data hasn't fully arrived
+                    }
+                    end
+                }
+                (b'*', Ok(-1 | 0)) => after_line,
+                (b'*', Ok(count)) if count > 0 => {
+                    // The array's items come next; it's done once they all are.
+                    self.open_arrays.push(count as usize);
+                    self.pos = after_line;
+                    continue;
+                }
+                _ => return true, // invalid: let `parse` report it
+            };
+            self.pos = item_end;
+
+            // That item fills one slot of the innermost open array, which may
+            // complete it, which fills a slot of the array around it, and so on.
+            loop {
+                let Some(remaining) = self.open_arrays.last_mut() else {
+                    return true; // not inside any array: the whole frame is here
+                };
+                *remaining -= 1;
+                if *remaining > 0 {
+                    break;
+                }
+                self.open_arrays.pop();
+            }
+        }
+    }
+}
+
+/// Where the next `\r\n` at or after `from` starts, if there is one.
+fn find_crlf(buf: &[u8], from: usize) -> Option<usize> {
+    let offset = buf
+        .get(from..)?
+        .windows(2)
+        .position(|pair| pair == b"\r\n")?;
+    Some(from + offset)
+}
+
 /// Reads one frame starting at `pos` and moves `pos` to just after it.
 fn parse_frame(buf: &[u8], pos: &mut usize) -> Result<Option<Frame>, ParseError> {
     let Some(line) = read_line(buf, pos) else {
@@ -195,5 +278,60 @@ mod tests {
         assert!(parse(b":abc\r\n").is_err()); // not a number
         assert!(parse(b"$-5\r\n").is_err()); // negative length
         assert!(parse(b"$2\r\nhello\r\n").is_err()); // data longer than its length
+    }
+
+    /// Frames of every shape, including awkward ones.
+    fn sample_frames() -> Vec<Frame> {
+        vec![
+            Frame::Simple("OK".into()),
+            Frame::Error("ERR no".into()),
+            Frame::Integer(-42),
+            bulk(""),
+            bulk("a\r\nb"),
+            Frame::Null,
+            Frame::NullArray,
+            Frame::Array(vec![]),
+            Frame::Array(vec![bulk("SET"), bulk("key"), bulk("value")]),
+            Frame::Array(vec![
+                Frame::Array(vec![]),
+                Frame::Array(vec![Frame::Integer(1), Frame::Array(vec![bulk("deep")])]),
+                Frame::Null,
+                Frame::NullArray,
+            ]),
+        ]
+    }
+
+    #[test]
+    fn scanner_is_ready_exactly_when_the_frame_is_complete() {
+        for frame in sample_frames() {
+            let bytes = frame.encode();
+            // Feed the same scanner a growing buffer, one byte at a time.
+            let mut scanner = Scanner::default();
+            for cut in 0..bytes.len() {
+                assert!(!scanner.ready(&bytes[..cut]), "{frame:?} cut at {cut}");
+            }
+            assert!(scanner.ready(&bytes), "{frame:?}");
+        }
+    }
+
+    #[test]
+    fn scanner_stops_at_the_end_of_the_first_frame() {
+        let mut bytes = Frame::Array(vec![bulk("PING")]).encode();
+        bytes.extend_from_slice(b"*1\r\n$4\r\nPI"); // the start of the next command
+        assert!(Scanner::default().ready(&bytes));
+    }
+
+    #[test]
+    fn scanner_is_ready_on_invalid_input_so_parse_can_report_it() {
+        for input in [
+            &b"?what\r\n"[..],
+            b"\r\n",
+            b":abc\r\n",
+            b"$-5\r\n",
+            b"*x\r\n",
+        ] {
+            assert!(Scanner::default().ready(input), "{input:?}");
+            assert!(parse(input).is_err(), "{input:?}");
+        }
     }
 }
