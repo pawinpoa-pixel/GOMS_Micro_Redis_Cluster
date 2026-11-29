@@ -1,8 +1,8 @@
 //! The router: speaks RESP2 to clients and sends each command to the
 //! storage node that owns its key.
 //!
-//! For now the ring is fixed when the router starts. Later stages get it
-//! from the coordinator and let it change.
+//! For now the router gets the ring once, from the coordinator, when it
+//! starts (see `bin/router.rs`), and keeps it.
 
 use crate::client::Client;
 use crate::command::Command;
@@ -142,15 +142,32 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::Node;
     use crate::server;
+    use crate::view::View;
     use std::time::Duration;
 
-    /// Starts a storage node on a free port and returns its address.
-    async fn start_node() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        tokio::spawn(server::run(listener));
-        address
+    /// Starts `count` storage nodes on free ports, each already holding the
+    /// view of all of them (as if the coordinator had sent it), and returns
+    /// their addresses.
+    async fn start_nodes(count: usize) -> Vec<String> {
+        let mut listeners = Vec::new();
+        for _ in 0..count {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            listeners.push((listener, address));
+        }
+        let addresses: Vec<String> = listeners.iter().map(|(_, a)| a.clone()).collect();
+        let view = View {
+            epoch: 1,
+            ring: Ring::new(&addresses, 50),
+        };
+        for (listener, address) in listeners {
+            let node = Node::new(address);
+            node.set_view(view.clone()).unwrap();
+            tokio::spawn(server::run(listener, node));
+        }
+        addresses
     }
 
     /// Starts a router over `nodes` and returns its address.
@@ -163,7 +180,7 @@ mod tests {
 
     /// Three nodes and a router in front of them.
     async fn start_cluster() -> (Vec<String>, String) {
-        let nodes = vec![start_node().await, start_node().await, start_node().await];
+        let nodes = start_nodes(3).await;
         let router = start_router(&nodes).await;
         (nodes, router)
     }
@@ -199,11 +216,13 @@ mod tests {
         for key in &keys {
             let owner = ring.owner(key.as_bytes()).unwrap();
             used.insert(owner.to_string());
+            // The other nodes don't even admit to knowing the key.
+            let moved = Frame::Error(format!("MOVED 1 {owner}"));
             for node in &nodes {
                 let expected = if node == owner {
                     bulk("v")
                 } else {
-                    Frame::Null
+                    moved.clone()
                 };
                 assert_eq!(
                     call(&mut connect(node).await, &["GET", key]).await,

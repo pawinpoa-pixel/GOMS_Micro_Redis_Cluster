@@ -6,7 +6,7 @@ use crate::frame::Frame;
 
 /// Every command finishes straight away (there are no blocking commands
 /// in this mini), so this doesn't need to be `async`.
-pub fn execute(command: Command, db: &Db) -> Frame {
+pub fn execute(command: Command, db: &mut Db) -> Frame {
     match command {
         Command::Ping(None) => Frame::Simple("PONG".into()),
         Command::Ping(Some(message)) => Frame::Bulk(message),
@@ -97,94 +97,94 @@ mod tests {
     #[test]
     fn ping_replies_pong() {
         assert_eq!(
-            execute(Command::Ping(None), &Db::new()),
+            execute(Command::Ping(None), &mut Db::new()),
             Frame::Simple("PONG".into())
         );
     }
 
     #[test]
     fn ping_with_message_echoes_it() {
-        let reply = execute(Command::Ping(Some(bytes("hello"))), &Db::new());
+        let reply = execute(Command::Ping(Some(bytes("hello"))), &mut Db::new());
         assert_eq!(reply, Frame::Bulk(bytes("hello")));
     }
 
     #[test]
     fn get_missing_key_replies_null() {
-        assert_eq!(execute(get("name"), &Db::new()), Frame::Null);
+        assert_eq!(execute(get("name"), &mut Db::new()), Frame::Null);
     }
 
     #[test]
     fn set_replies_ok_and_get_returns_the_value() {
-        let db = Db::new();
-        assert_eq!(execute(set("name", "Ada"), &db), ok());
-        assert_eq!(execute(get("name"), &db), Frame::Bulk(bytes("Ada")));
+        let mut db = Db::new();
+        assert_eq!(execute(set("name", "Ada"), &mut db), ok());
+        assert_eq!(execute(get("name"), &mut db), Frame::Bulk(bytes("Ada")));
     }
 
     #[test]
     fn exists_replies_with_the_count() {
-        let db = Db::new();
-        execute(set("name", "Ada"), &db);
+        let mut db = Db::new();
+        execute(set("name", "Ada"), &mut db);
 
         let exists = Command::Exists {
             keys: vec![bytes("name"), bytes("age"), bytes("name")],
         };
-        assert_eq!(execute(exists, &db), Frame::Integer(2));
+        assert_eq!(execute(exists, &mut db), Frame::Integer(2));
     }
 
     #[test]
     fn push_replies_with_the_new_length() {
-        let db = Db::new();
-        assert_eq!(execute(rpush("q", &["a", "b"]), &db), Frame::Integer(2));
-        assert_eq!(execute(rpush("q", &["c"]), &db), Frame::Integer(3));
+        let mut db = Db::new();
+        assert_eq!(execute(rpush("q", &["a", "b"]), &mut db), Frame::Integer(2));
+        assert_eq!(execute(rpush("q", &["c"]), &mut db), Frame::Integer(3));
     }
 
     #[test]
     fn lrange_replies_with_an_array_of_items() {
-        let db = Db::new();
-        execute(rpush("q", &["a", "b", "c"]), &db);
+        let mut db = Db::new();
+        execute(rpush("q", &["a", "b", "c"]), &mut db);
         assert_eq!(
-            execute(lrange("q", 0, -1), &db),
+            execute(lrange("q", 0, -1), &mut db),
             bulk_array(&["a", "b", "c"])
         );
-        assert_eq!(execute(lrange("q", 1, 1), &db), bulk_array(&["b"]));
-        assert_eq!(execute(lrange("missing", 0, -1), &db), bulk_array(&[]));
+        assert_eq!(execute(lrange("q", 1, 1), &mut db), bulk_array(&["b"]));
+        assert_eq!(execute(lrange("missing", 0, -1), &mut db), bulk_array(&[]));
     }
 
     #[test]
     fn llen_replies_with_the_length() {
-        let db = Db::new();
-        execute(rpush("q", &["a", "b"]), &db);
+        let mut db = Db::new();
+        execute(rpush("q", &["a", "b"]), &mut db);
         assert_eq!(
-            execute(Command::Llen { key: bytes("q") }, &db),
+            execute(Command::Llen { key: bytes("q") }, &mut db),
             Frame::Integer(2)
         );
         assert_eq!(
-            execute(Command::Llen { key: bytes("none") }, &db),
+            execute(Command::Llen { key: bytes("none") }, &mut db),
             Frame::Integer(0)
         );
     }
 
     #[test]
     fn mixing_strings_and_lists_replies_wrongtype() {
-        let db = Db::new();
-        execute(rpush("q", &["a"]), &db);
-        execute(set("name", "Ada"), &db);
+        let mut db = Db::new();
+        execute(rpush("q", &["a"]), &mut db);
+        execute(set("name", "Ada"), &mut db);
 
-        assert_eq!(execute(get("q"), &db), wrong_type());
-        assert_eq!(execute(rpush("name", &["a"]), &db), wrong_type());
-        assert_eq!(execute(lrange("name", 0, -1), &db), wrong_type());
+        assert_eq!(execute(get("q"), &mut db), wrong_type());
+        assert_eq!(execute(rpush("name", &["a"]), &mut db), wrong_type());
+        assert_eq!(execute(lrange("name", 0, -1), &mut db), wrong_type());
         assert_eq!(
-            execute(Command::Llen { key: bytes("name") }, &db),
+            execute(Command::Llen { key: bytes("name") }, &mut db),
             wrong_type()
         );
     }
 
     #[test]
     fn only_database_0_can_be_selected() {
-        let db = Db::new();
-        assert_eq!(execute(Command::Select { index: 0 }, &db), ok());
+        let mut db = Db::new();
+        assert_eq!(execute(Command::Select { index: 0 }, &mut db), ok());
         assert_eq!(
-            execute(Command::Select { index: 1 }, &db),
+            execute(Command::Select { index: 1 }, &mut db),
             Frame::Error("ERR SELECT is not allowed in cluster mode".into())
         );
     }
@@ -192,8 +192,8 @@ mod tests {
     #[test]
     fn select_0_works_at_any_time() {
         // Unlike Mini 2, SELECT is not limited to the first command.
-        let db = Db::new();
-        execute(set("name", "Ada"), &db);
-        assert_eq!(execute(Command::Select { index: 0 }, &db), ok());
+        let mut db = Db::new();
+        execute(set("name", "Ada"), &mut db);
+        assert_eq!(execute(Command::Select { index: 0 }, &mut db), ok());
     }
 }

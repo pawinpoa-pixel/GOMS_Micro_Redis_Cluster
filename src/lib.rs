@@ -1,11 +1,15 @@
 pub mod client;
 pub mod command;
 pub mod connection;
+pub mod coordinator;
 pub mod db;
 pub mod execute;
 pub mod frame;
+pub mod internal;
 pub mod net;
+pub mod node;
 pub mod parser;
 pub mod ring;
 pub mod router;
 pub mod server;
+pub mod view;

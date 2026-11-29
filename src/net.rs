@@ -1,7 +1,8 @@
 //! Small networking helpers shared by every process in the cluster.
 
+use std::io;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 
 /// Waits for the next client and returns its socket.
@@ -42,5 +43,26 @@ pub fn raise_open_file_limit() {
     match rlimit::increase_nofile_limit(u64::MAX) {
         Ok(limit) => println!("open file limit: {limit}"),
         Err(e) => eprintln!("could not raise the open file limit: {e}"),
+    }
+}
+
+/// Runs `attempt` until it succeeds, pausing briefly between tries, and gives
+/// up with the last error once `patience` has passed.
+///
+/// For startup, when the process we need may not be listening yet. (Start
+/// scripts launch everything at once, and a freshly built binary can take a
+/// moment to start on macOS while it's being checked.)
+pub async fn patiently<T, F, Fut>(patience: Duration, mut attempt: F) -> io::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = io::Result<T>>,
+{
+    let deadline = Instant::now() + patience;
+    loop {
+        match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(e) if Instant::now() >= deadline => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
     }
 }

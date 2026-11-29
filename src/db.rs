@@ -1,11 +1,10 @@
-//! The data store that every client of one storage node shares.
+//! The data one storage node holds.
 //!
-//! All the data sits behind one lock (`Mutex`). Each command takes the lock,
-//! does all of its work, and releases it. So no two commands ever overlap:
-//! each one happens at a single instant (while it holds the lock).
+//! This is a plain map with no lock of its own: the node (`node.rs`) keeps
+//! it behind one lock together with the node's view of the ring, so that a
+//! command's ownership check and the command itself happen at one instant.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
 
 /// What a key holds. Our commands use two kinds of value.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,11 +26,9 @@ pub enum Side {
 #[derive(Debug, PartialEq)]
 pub struct WrongType;
 
-/// A handle to the shared store. Cloning it is cheap: every clone points
-/// at the same data (that's what the `Arc` is for).
-#[derive(Clone, Default)]
+#[derive(Debug, Default)]
 pub struct Db {
-    entries: Arc<Mutex<HashMap<Vec<u8>, Value>>>,
+    entries: HashMap<Vec<u8>, Value>,
 }
 
 impl Db {
@@ -41,8 +38,7 @@ impl Db {
 
     /// The string stored at `key`. Fails if `key` holds a list.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, WrongType> {
-        let entries = self.entries.lock().unwrap();
-        match entries.get(key) {
+        match self.entries.get(key) {
             None => Ok(None),
             Some(Value::String(value)) => Ok(Some(value.clone())),
             Some(Value::List(_)) => Err(WrongType),
@@ -50,9 +46,8 @@ impl Db {
     }
 
     /// Stores a string at `key`, replacing whatever was there (even a list).
-    pub fn set(&self, key: Vec<u8>, value: Vec<u8>) {
-        let mut entries = self.entries.lock().unwrap();
-        entries.insert(key, Value::String(value));
+    pub fn set(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        self.entries.insert(key, Value::String(value));
     }
 
     /// Adds `values` one by one to the `side` end of the list at `key`,
@@ -61,9 +56,14 @@ impl Db {
     ///
     /// Pushing one by one to the left reverses the order, like real Redis:
     /// LPUSH list a b c gives the list [c, b, a].
-    pub fn push(&self, key: Vec<u8>, values: Vec<Vec<u8>>, side: Side) -> Result<usize, WrongType> {
-        let mut entries = self.entries.lock().unwrap();
-        let value = entries
+    pub fn push(
+        &mut self,
+        key: Vec<u8>,
+        values: Vec<Vec<u8>>,
+        side: Side,
+    ) -> Result<usize, WrongType> {
+        let value = self
+            .entries
             .entry(key)
             .or_insert_with(|| Value::List(VecDeque::new()));
         let Value::List(list) = value else {
@@ -83,8 +83,7 @@ impl Db {
     /// Negative indexes count from the end (-1 is the last item), and indexes
     /// past either end are clamped, like Redis. A missing key is an empty list.
     pub fn range(&self, key: &[u8], start: i64, stop: i64) -> Result<Vec<Vec<u8>>, WrongType> {
-        let entries = self.entries.lock().unwrap();
-        let list = match entries.get(key) {
+        let list = match self.entries.get(key) {
             None => return Ok(Vec::new()),
             Some(Value::String(_)) => return Err(WrongType),
             Some(Value::List(list)) => list,
@@ -113,8 +112,7 @@ impl Db {
 
     /// How many items the list at `key` has. A missing key is an empty list.
     pub fn len(&self, key: &[u8]) -> Result<usize, WrongType> {
-        let entries = self.entries.lock().unwrap();
-        match entries.get(key) {
+        match self.entries.get(key) {
             None => Ok(0),
             Some(Value::String(_)) => Err(WrongType),
             Some(Value::List(list)) => Ok(list.len()),
@@ -122,10 +120,10 @@ impl Db {
     }
 
     /// Counts how many of `keys` exist. A key listed twice counts twice.
-    /// All keys are checked under one lock, so the count is from one instant.
     pub fn count_existing(&self, keys: &[Vec<u8>]) -> usize {
-        let entries = self.entries.lock().unwrap();
-        keys.iter().filter(|key| entries.contains_key(*key)).count()
+        keys.iter()
+            .filter(|key| self.entries.contains_key(*key))
+            .count()
     }
 }
 
@@ -139,7 +137,7 @@ mod tests {
 
     /// A database holding the list `q` = [a, b, c, d, e].
     fn with_list() -> Db {
-        let db = Db::new();
+        let mut db = Db::new();
         db.push(
             b"q".to_vec(),
             words(&["a", "b", "c", "d", "e"]),
@@ -156,14 +154,14 @@ mod tests {
 
     #[test]
     fn get_returns_what_set_stored() {
-        let db = Db::new();
+        let mut db = Db::new();
         db.set(b"name".to_vec(), b"Ada".to_vec());
         assert_eq!(db.get(b"name"), Ok(Some(b"Ada".to_vec())));
     }
 
     #[test]
     fn set_overwrites_the_old_value() {
-        let db = Db::new();
+        let mut db = Db::new();
         db.set(b"name".to_vec(), b"Ada".to_vec());
         db.set(b"name".to_vec(), b"Grace".to_vec());
         assert_eq!(db.get(b"name"), Ok(Some(b"Grace".to_vec())));
@@ -171,7 +169,7 @@ mod tests {
 
     #[test]
     fn rpush_adds_to_the_back_and_returns_the_length() {
-        let db = Db::new();
+        let mut db = Db::new();
         assert_eq!(
             db.push(b"q".to_vec(), words(&["a", "b"]), Side::Right),
             Ok(2)
@@ -182,7 +180,7 @@ mod tests {
 
     #[test]
     fn lpush_adds_to_the_front_one_by_one() {
-        let db = Db::new();
+        let mut db = Db::new();
         db.push(b"q".to_vec(), words(&["x"]), Side::Right).unwrap();
         assert_eq!(
             db.push(b"q".to_vec(), words(&["a", "b", "c"]), Side::Left),
@@ -193,7 +191,7 @@ mod tests {
 
     #[test]
     fn push_onto_a_string_is_wrong_type_and_changes_nothing() {
-        let db = Db::new();
+        let mut db = Db::new();
         db.set(b"name".to_vec(), b"Ada".to_vec());
         assert_eq!(
             db.push(b"name".to_vec(), words(&["a"]), Side::Right),
@@ -239,7 +237,7 @@ mod tests {
 
     #[test]
     fn list_commands_on_a_string_are_wrong_type() {
-        let db = Db::new();
+        let mut db = Db::new();
         db.set(b"name".to_vec(), b"Ada".to_vec());
         assert_eq!(db.range(b"name", 0, -1), Err(WrongType));
         assert_eq!(db.len(b"name"), Err(WrongType));
@@ -252,14 +250,14 @@ mod tests {
 
     #[test]
     fn set_replaces_a_list() {
-        let db = with_list();
+        let mut db = with_list();
         db.set(b"q".to_vec(), b"now a string".to_vec());
         assert_eq!(db.get(b"q"), Ok(Some(b"now a string".to_vec())));
     }
 
     #[test]
     fn counts_existing_keys_including_repeats() {
-        let db = with_list();
+        let mut db = with_list();
         db.set(b"a".to_vec(), b"1".to_vec());
 
         let keys = [
@@ -269,14 +267,5 @@ mod tests {
             b"a".to_vec(),
         ];
         assert_eq!(db.count_existing(&keys), 3);
-    }
-
-    #[test]
-    fn clones_share_the_same_data() {
-        // Each client task gets its own clone, and they must all see one store.
-        let db = Db::new();
-        let other_client = db.clone();
-        other_client.set(b"name".to_vec(), b"Ada".to_vec());
-        assert_eq!(db.get(b"name"), Ok(Some(b"Ada".to_vec())));
     }
 }

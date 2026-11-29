@@ -1,7 +1,9 @@
-//! A storage node: holds part of the cluster's data.
+//! A storage node: holds part of the cluster's data, and serves only the
+//! keys that its view of the ring says it owns.
 
 use clap::Parser;
-use micro_redis_cluster::{net, server};
+use micro_redis_cluster::{net, node::Node, server};
+use std::process::ExitCode;
 use tokio::net::TcpListener;
 
 /// A Micro-Redis storage node.
@@ -14,13 +16,24 @@ struct Args {
 }
 
 #[tokio::main]
-async fn main() -> std::io::Result<()> {
-    let args = Args::parse();
+async fn main() -> ExitCode {
+    // Report startup failures as a plain sentence, not Rust's debug output.
+    match run(Args::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("storage node: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(args: Args) -> std::io::Result<()> {
     net::raise_open_file_limit();
 
     let listener = TcpListener::bind(&args.addr).await?;
     println!("storage node listening on {}", args.addr);
 
-    server::run(listener).await;
+    // It owns no keys until the coordinator sends it a view.
+    server::run(listener, Node::new(args.addr)).await;
     Ok(())
 }

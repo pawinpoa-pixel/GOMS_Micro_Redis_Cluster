@@ -46,6 +46,10 @@ impl fmt::Display for CommandError {
 impl std::error::Error for CommandError {}
 
 impl CommandError {
+    pub fn new(message: impl Into<String>) -> Self {
+        CommandError(message.into())
+    }
+
     /// The error reply we send to the client.
     pub fn into_frame(self) -> Frame {
         Frame::Error(self.0)
@@ -127,7 +131,7 @@ impl Command {
 }
 
 /// Checks the frame is an array of bulk strings and returns those strings.
-fn into_words(frame: Frame) -> Result<Vec<Vec<u8>>, CommandError> {
+pub(crate) fn into_words(frame: Frame) -> Result<Vec<Vec<u8>>, CommandError> {
     let Frame::Array(items) = frame else {
         return Err(CommandError("ERR expected an array of bulk strings".into()));
     };

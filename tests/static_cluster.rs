@@ -1,9 +1,12 @@
-//! End-to-end tests of a static cluster (3 storage nodes behind routers),
-//! all running in this test process and talking over real TCP.
+//! End-to-end tests of a static cluster (3 storage nodes, a coordinator and a
+//! router), all running in this test process and talking over real TCP.
 
 use micro_redis_cluster::client::Client;
+use micro_redis_cluster::coordinator::{self, Coordinator};
 use micro_redis_cluster::frame::Frame;
+use micro_redis_cluster::node::Node;
 use micro_redis_cluster::ring::Ring;
+use micro_redis_cluster::view::{self, View};
 use micro_redis_cluster::{router, server};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -16,20 +19,28 @@ async fn free_listener() -> (TcpListener, String) {
     (listener, address)
 }
 
-/// Starts 3 storage nodes and one router over them; returns the router's address.
+/// Starts 3 empty storage nodes, a coordinator for them, and a router that
+/// gets its ring from the coordinator, the way the real binaries do.
+/// Returns the router's address.
 async fn start_cluster() -> String {
     let mut nodes = Vec::new();
     for _ in 0..3 {
         let (listener, address) = free_listener().await;
-        tokio::spawn(server::run(listener));
+        tokio::spawn(server::run(listener, Node::new(&address)));
         nodes.push(address);
     }
-    start_router(&nodes).await
-}
 
-async fn start_router(nodes: &[String]) -> String {
+    let view = View {
+        epoch: 1,
+        ring: Ring::new(&nodes, 100),
+    };
+    let (listener, coordinator_address) = free_listener().await;
+    let coordinator = Coordinator::start(view).await.unwrap();
+    tokio::spawn(coordinator::run(listener, coordinator));
+
+    let view = view::fetch(&coordinator_address).await.unwrap();
     let (listener, address) = free_listener().await;
-    tokio::spawn(router::run(listener, Ring::new(nodes, 100)));
+    tokio::spawn(router::run(listener, view.ring));
     address
 }
 

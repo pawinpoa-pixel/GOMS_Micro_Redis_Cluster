@@ -2,7 +2,9 @@
 //! storage node that owns the command's key.
 
 use clap::Parser;
-use micro_redis_cluster::{net, ring::Ring, router};
+use micro_redis_cluster::{net, router, view};
+use std::process::ExitCode;
+use std::time::Duration;
 use tokio::net::TcpListener;
 
 /// A Micro-Redis cluster router.
@@ -13,24 +15,44 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:6379")]
     addr: String,
 
-    /// A storage node's address (host:port). Repeat for each node.
-    #[arg(long = "node", required = true)]
-    nodes: Vec<String>,
-
-    /// How many virtual nodes each storage node gets on the ring.
-    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
-    vnodes: u32,
+    /// The coordinator's address (host:port). The router gets the ring from it.
+    #[arg(long, default_value = "127.0.0.1:7000")]
+    coordinator: String,
 }
 
 #[tokio::main]
-async fn main() -> std::io::Result<()> {
-    let args = Args::parse();
-    let ring = Ring::new(&args.nodes, args.vnodes);
+async fn main() -> ExitCode {
+    // Report startup failures as a plain sentence, not Rust's debug output.
+    match run(Args::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("router: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(args: Args) -> std::io::Result<()> {
     net::raise_open_file_limit();
 
     let listener = TcpListener::bind(&args.addr).await?;
-    println!("router listening on {}", args.addr);
+    // The coordinator may still be starting, so keep asking for a while.
+    let view = net::patiently(Duration::from_secs(10), || view::fetch(&args.coordinator))
+        .await
+        .map_err(|e| {
+            let coordinator = &args.coordinator;
+            std::io::Error::new(
+                e.kind(),
+                format!("cannot reach the coordinator at {coordinator}: {e}"),
+            )
+        })?;
+    println!(
+        "router listening on {} (epoch {}, {} storage nodes)",
+        args.addr,
+        view.epoch,
+        view.ring.nodes().count()
+    );
 
-    router::run(listener, ring).await;
+    router::run(listener, view.ring).await;
     Ok(())
 }
