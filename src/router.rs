@@ -1,41 +1,141 @@
 //! The router: speaks RESP2 to clients and sends each command to the
 //! storage node that owns its key.
 //!
-//! For now the router gets the ring once, from the coordinator, when it
-//! starts (see `bin/router.rs`), and keeps it.
+//! The router's view of the ring can fall behind (it may have been slow to
+//! hear about a change, or paused). It never needs to be told: a node that
+//! doesn't own a key refuses with `MOVED <epoch> <owner>`. If that epoch is
+//! newer than ours, the router asks that same node for its view, which is at
+//! least that new, and tries again.
+//!
+//! Why ask the node and not the coordinator? Every view a node holds came
+//! from the coordinator, so it's just as authoritative, and the node is never
+//! behind it (the coordinator installs a view on the nodes before it hands
+//! it out). Asking the node also reuses the connection we already have: a
+//! first version opened a new connection to the coordinator on every refusal,
+//! and under load that used up every free local port.
+//!
+//! Retrying after `MOVED` is always safe, because a node refuses *before* it
+//! runs anything (see `node.rs`): a refused command has had no effect.
 
 use crate::client::Client;
 use crate::command::Command;
 use crate::connection::Connection;
 use crate::execute;
 use crate::frame::Frame;
+use crate::internal::Internal;
 use crate::net;
-use crate::ring::Ring;
+use crate::node::Moved;
 use crate::server::read_command;
+use crate::view::View;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 
-/// Accepts clients on `listener` forever, routing their commands with `ring`.
-pub async fn run(listener: TcpListener, ring: Ring) {
-    let ring = Arc::new(ring);
+/// How long the router keeps retrying one command before giving up.
+/// Commands on a key that is moving may stall, but only briefly.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Between retries that taught us nothing new, wait this long at first...
+const FIRST_PAUSE: Duration = Duration::from_millis(1);
+/// ...doubling each time, up to this.
+const LONGEST_PAUSE: Duration = Duration::from_millis(50);
+
+/// The router's view of the ring, shared by all its clients, and where to
+/// get a newer one.
+pub struct Routes {
+    view: RwLock<Arc<View>>,
+    coordinator_address: String,
+    /// One connection to the coordinator, kept open and shared, opened when
+    /// first needed. (The lock also means only one client asks at a time.)
+    coordinator: tokio::sync::Mutex<Option<Client>>,
+    patience: Duration,
+}
+
+impl Routes {
+    pub fn new(view: View, coordinator: impl Into<String>) -> Arc<Routes> {
+        Routes::with_patience(view, coordinator, PATIENCE)
+    }
+
+    /// Like `new`, but gives up on a command after `patience` (for tests).
+    pub fn with_patience(
+        view: View,
+        coordinator: impl Into<String>,
+        patience: Duration,
+    ) -> Arc<Routes> {
+        Arc::new(Routes {
+            view: RwLock::new(Arc::new(view)),
+            coordinator_address: coordinator.into(),
+            coordinator: tokio::sync::Mutex::new(None),
+            patience,
+        })
+    }
+
+    pub fn current(&self) -> Arc<View> {
+        self.view.read().unwrap().clone()
+    }
+
+    /// Switches to `view` if it's newer than ours. Views only move forward,
+    /// so a slow answer can never take us back to an older ring.
+    fn offer(&self, view: View) {
+        let mut current = self.view.write().unwrap();
+        if view.epoch > current.epoch {
+            *current = Arc::new(view);
+        }
+    }
+
+    /// Asks the coordinator for its latest view. Used when a node can't be
+    /// reached (it may have left the ring) or when the ring is empty, since
+    /// then there's no node to ask.
+    async fn refresh(&self) {
+        let mut coordinator = self.coordinator.lock().await;
+        let reply = match coordinator.as_mut() {
+            Some(client) => client.call(Internal::View.to_words()).await,
+            None => match Client::connect(&self.coordinator_address).await {
+                Ok(client) => {
+                    let client = coordinator.insert(client);
+                    client.call(Internal::View.to_words()).await
+                }
+                Err(e) => Err(e),
+            },
+        };
+        let view = reply.and_then(|frame| {
+            View::from_frame(frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        });
+        match view {
+            Ok(view) => self.offer(view),
+            Err(e) => {
+                // Reconnect next time. We keep our view and the command is
+                // retried or answered with an error, so this isn't fatal.
+                *coordinator = None;
+                eprintln!(
+                    "cannot get the view from the coordinator at {}: {e}",
+                    self.coordinator_address
+                );
+            }
+        }
+    }
+}
+
+/// Accepts clients on `listener` forever, routing their commands with `routes`.
+pub async fn run(listener: TcpListener, routes: Arc<Routes>) {
     loop {
         let (socket, addr) = net::accept(&listener).await;
 
-        let ring = ring.clone();
+        let routes = routes.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_client(socket, ring).await {
+            if let Err(e) = handle_client(socket, routes).await {
                 eprintln!("client {addr} error: {e}");
             }
         });
     }
 }
 
-async fn handle_client(socket: TcpStream, ring: Arc<Ring>) -> io::Result<()> {
+async fn handle_client(socket: TcpStream, routes: Arc<Routes>) -> io::Result<()> {
     let mut connection = Connection::new(socket);
     let mut session = Session {
-        ring,
+        routes,
         nodes: HashMap::new(),
     };
 
@@ -48,12 +148,29 @@ async fn handle_client(socket: TcpStream, ring: Arc<Ring>) -> io::Result<()> {
 
 /// One client's connection to the router.
 struct Session {
-    ring: Arc<Ring>,
+    routes: Arc<Routes>,
     /// This client's connections to the storage nodes, opened when first needed.
     ///
     /// Each client gets its own, so its commands reach a node in the order it
     /// sent them, and a slow command never holds up another client.
     nodes: HashMap<String, Client>,
+}
+
+/// Why `forward` got no reply.
+enum Failure {
+    /// We couldn't connect, so nothing was sent.
+    Unreachable(String),
+    /// The connection broke after we sent the command, so the node may or
+    /// may not have run it.
+    Lost(String),
+}
+
+impl Failure {
+    fn into_frame(self) -> Frame {
+        match self {
+            Failure::Unreachable(message) | Failure::Lost(message) => Frame::Error(message),
+        }
+    }
 }
 
 impl Session {
@@ -73,11 +190,70 @@ impl Session {
             Command::Exists { keys } => self.exists(&keys).await,
             command => {
                 let key = command.key().expect("every other command has one key");
-                match self.owner(key) {
-                    Ok(node) => self.forward(&node, &frame).await,
-                    Err(reply) => reply,
-                }
+                self.route(key, &frame).await
             }
+        }
+    }
+
+    /// Sends `request`, a command on `key`, to the key's owner, catching up
+    /// and retrying for as long as nodes refuse it.
+    async fn route(&mut self, key: &[u8], request: &Frame) -> Frame {
+        let deadline = Instant::now() + self.routes.patience;
+        let mut pause = FIRST_PAUSE;
+        let mut first_retry = true;
+
+        loop {
+            let view = self.routes.current();
+            let Some(node) = self.owner(&view, key).await else {
+                return Frame::Error("ERR the cluster has no storage nodes".into());
+            };
+
+            let refusal = match self.forward(&node, request).await {
+                Ok(reply) => match Moved::from_frame(&reply) {
+                    None => return reply,
+                    Some(moved) => {
+                        if moved.epoch > self.routes.current().epoch {
+                            self.catch_up_from(&node).await;
+                        }
+                        // (If the node is *behind* us, it will catch up soon;
+                        // we just wait a little and try it again.)
+                        reply
+                    }
+                },
+                Err(failure) => {
+                    // A node only goes away after it has been removed, and by
+                    // then it owns nothing and refuses every command. A node
+                    // replies as soon as it has run a command, and the reply
+                    // arrives before the connection's end. So if the node has
+                    // left the ring, it can't have run this command, and
+                    // trying its new owner can't apply it twice. If the node
+                    // is still in the ring, we can't tell, so we give up.
+                    self.routes.refresh().await;
+                    if self.routes.current().ring.contains(&node) {
+                        return failure.into_frame();
+                    }
+                    failure.into_frame()
+                }
+            };
+
+            if Instant::now() >= deadline {
+                let Frame::Error(last) = refusal else {
+                    unreachable!("we only retry after an error")
+                };
+                return Frame::Error(format!(
+                    "TRYAGAIN gave up after {:?} of refusals (last: {last})",
+                    self.routes.patience
+                ));
+            }
+            // Retry at once if we just learned a newer view; otherwise pause,
+            // so a node that is behind, or two nodes that disagree for a
+            // moment, aren't hammered.
+            let learned = self.routes.current().epoch > view.epoch;
+            if !(learned || first_retry) {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(LONGEST_PAUSE);
+            }
+            first_retry = false;
         }
     }
 
@@ -85,104 +261,224 @@ impl Session {
     /// its own keys and add up the answers. (A key named twice is counted twice,
     /// as in Redis, because it's sent twice.)
     async fn exists(&mut self, keys: &[Vec<u8>]) -> Frame {
+        let view = self.routes.current();
         let mut by_node: BTreeMap<String, Vec<&[u8]>> = BTreeMap::new();
         for key in keys {
-            match self.owner(key) {
-                Ok(node) => by_node.entry(node).or_default().push(key),
-                Err(reply) => return reply,
+            match self.owner(&view, key).await {
+                Some(node) => by_node.entry(node).or_default().push(key),
+                None => return Frame::Error("ERR the cluster has no storage nodes".into()),
             }
         }
 
         let mut total = 0;
         for (node, keys) in by_node {
-            let words = [&b"EXISTS"[..]].into_iter().chain(keys);
-            let request = Frame::Array(words.map(|w| Frame::Bulk(w.to_vec())).collect());
-            match self.forward(&node, &request).await {
-                Frame::Integer(count) => total += count,
-                other => return other, // an error: pass it on
+            let reply = self.forward(&node, &exists_request(&keys)).await;
+            match reply {
+                Ok(Frame::Integer(count)) => total += count,
+                // Our view was behind (or the node went away). The keys may
+                // now be spread differently, so ask about each one on its own,
+                // with the usual catching up and retrying.
+                Ok(ref refused) if Moved::from_frame(refused).is_some() => {
+                    for key in keys {
+                        match self.route(key, &exists_request(&[key])).await {
+                            Frame::Integer(count) => total += count,
+                            other => return other,
+                        }
+                    }
+                }
+                Ok(other) => return other, // an error: pass it on
+                Err(failure) => return failure.into_frame(),
             }
         }
         Frame::Integer(total)
     }
 
-    /// The node that owns `key`, or an error reply if there are no nodes.
-    fn owner(&self, key: &[u8]) -> Result<String, Frame> {
-        match self.ring.owner(key) {
-            Some(node) => Ok(node.to_string()),
-            None => Err(Frame::Error("ERR the cluster has no storage nodes".into())),
+    /// Adopts `node`'s view, if it's newer than ours.
+    async fn catch_up_from(&mut self, node: &str) {
+        let request = Frame::Array(
+            Internal::View
+                .to_words()
+                .into_iter()
+                .map(Frame::Bulk)
+                .collect(),
+        );
+        // If this fails we learn nothing, and the retry will find out why.
+        if let Ok(reply) = self.forward(node, &request).await
+            && let Ok(view) = View::from_frame(reply)
+        {
+            self.routes.offer(view);
         }
     }
 
-    /// Sends `request` to `node` and returns its reply.
+    /// The node that owns `key` under `view`. If the ring is empty, the
+    /// cluster may have gained nodes since, so we check with the coordinator.
+    async fn owner(&self, view: &View, key: &[u8]) -> Option<String> {
+        if let Some(node) = view.ring.owner(key) {
+            return Some(node.to_string());
+        }
+        self.routes.refresh().await;
+        self.routes.current().ring.owner(key).map(str::to_string)
+    }
+
+    /// Sends `request` to `node` once and returns its reply.
     ///
-    /// If the connection fails we do NOT send the command again: the node may
-    /// already have run it, and running an RPUSH twice would add the item twice.
-    /// The client gets an error instead, and the next command reconnects.
-    async fn forward(&mut self, node: &str, request: &Frame) -> Frame {
+    /// If the connection breaks we do NOT simply send the command again: the
+    /// node may already have run it, and running an RPUSH twice would add the
+    /// item twice. (`route` decides whether a retry is safe.)
+    async fn forward(&mut self, node: &str, request: &Frame) -> Result<Frame, Failure> {
         if !self.nodes.contains_key(node) {
             match Client::connect(node).await {
                 Ok(client) => {
                     self.nodes.insert(node.to_string(), client);
                 }
-                Err(e) => return Frame::Error(format!("ERR cannot reach node {node}: {e}")),
+                Err(e) => {
+                    return Err(Failure::Unreachable(format!(
+                        "ERR cannot reach node {node}: {e}"
+                    )));
+                }
             }
         }
 
         let client = self.nodes.get_mut(node).expect("connected just above");
         match client.send(request).await {
-            Ok(reply) => reply,
+            Ok(reply) => Ok(reply),
             Err(e) => {
                 self.nodes.remove(node);
-                Frame::Error(format!("ERR lost connection to node {node}: {e}"))
+                Err(Failure::Lost(format!(
+                    "ERR lost connection to node {node}: {e}"
+                )))
             }
         }
     }
+}
+
+fn exists_request(keys: &[&[u8]]) -> Frame {
+    let words = std::iter::once(&b"EXISTS"[..]).chain(keys.iter().copied());
+    Frame::Array(words.map(|w| Frame::Bulk(w.to_vec())).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::node::Node;
+    use crate::ring::Ring;
     use crate::server;
-    use crate::view::View;
-    use std::time::Duration;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-    /// Starts `count` storage nodes on free ports, each already holding the
-    /// view of all of them (as if the coordinator had sent it), and returns
-    /// their addresses.
-    async fn start_nodes(count: usize) -> Vec<String> {
-        let mut listeners = Vec::new();
-        for _ in 0..count {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap().to_string();
-            listeners.push((listener, address));
+    const VNODES: u32 = 50;
+
+    fn view_of(epoch: u64, nodes: &[String]) -> View {
+        View {
+            epoch,
+            ring: Ring::new(nodes, VNODES),
         }
-        let addresses: Vec<String> = listeners.iter().map(|(_, a)| a.clone()).collect();
-        let view = View {
-            epoch: 1,
-            ring: Ring::new(&addresses, 50),
-        };
-        for (listener, address) in listeners {
-            let node = Node::new(address);
-            node.set_view(view.clone()).unwrap();
-            tokio::spawn(server::run(listener, node));
-        }
-        addresses
     }
 
-    /// Starts a router over `nodes` and returns its address.
-    async fn start_router(nodes: &[String]) -> String {
+    async fn free_listener() -> (TcpListener, String) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        tokio::spawn(run(listener, Ring::new(nodes, 50)));
+        (listener, address)
+    }
+
+    /// Starts `count` storage nodes on free ports, each already holding
+    /// epoch 1 with all of them in it (as if the coordinator had sent it).
+    async fn start_nodes(count: usize) -> (Vec<String>, Vec<Node>) {
+        let mut listeners = Vec::new();
+        for _ in 0..count {
+            listeners.push(free_listener().await);
+        }
+        let addresses: Vec<String> = listeners.iter().map(|(_, a)| a.clone()).collect();
+        let mut nodes = Vec::new();
+        for (listener, address) in listeners {
+            let node = Node::new(address);
+            node.set_view(view_of(1, &addresses)).unwrap();
+            tokio::spawn(server::run(listener, node.clone()));
+            nodes.push(node);
+        }
+        (addresses, nodes)
+    }
+
+    /// Stands in for the coordinator: answers every request with `view`,
+    /// which the test can change whenever it likes.
+    struct FakeCoordinator {
+        address: String,
+        view: Arc<Mutex<View>>,
+        /// How many times it has been asked.
+        asked: Arc<AtomicUsize>,
+        /// How many connections have been made to it.
+        connections: Arc<AtomicUsize>,
+    }
+
+    impl FakeCoordinator {
+        async fn start(view: View) -> FakeCoordinator {
+            let (listener, address) = free_listener().await;
+            let view = Arc::new(Mutex::new(view));
+            let asked = Arc::new(AtomicUsize::new(0));
+            let connections = Arc::new(AtomicUsize::new(0));
+            let (shared, counter) = (view.clone(), asked.clone());
+            let connected = connections.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    connected.fetch_add(1, AtomicOrdering::SeqCst);
+                    let (view, counter) = (shared.clone(), counter.clone());
+                    tokio::spawn(async move {
+                        let mut connection = Connection::new(socket);
+                        while let Ok(Some(_)) = connection.read_frame().await {
+                            counter.fetch_add(1, AtomicOrdering::SeqCst);
+                            let reply = view.lock().unwrap().to_frame();
+                            connection.write_frame(&reply).await.unwrap();
+                        }
+                    });
+                }
+            });
+            FakeCoordinator {
+                address,
+                view,
+                asked,
+                connections,
+            }
+        }
+
+        fn set(&self, view: View) {
+            *self.view.lock().unwrap() = view;
+        }
+    }
+
+    /// Starts a router that starts out with `view`; returns its address.
+    async fn start_router(routes: Arc<Routes>) -> String {
+        let (listener, address) = free_listener().await;
+        tokio::spawn(run(listener, routes));
         address
     }
 
-    /// Three nodes and a router in front of them.
-    async fn start_cluster() -> (Vec<String>, String) {
-        let nodes = start_nodes(3).await;
-        let router = start_router(&nodes).await;
-        (nodes, router)
+    struct Cluster {
+        addresses: Vec<String>,
+        nodes: Vec<Node>,
+        coordinator: FakeCoordinator,
+        routes: Arc<Routes>,
+        router: String,
+    }
+
+    /// Nodes, a (fake) coordinator, and a router, all at epoch 1.
+    async fn start_cluster(count: usize) -> Cluster {
+        let (addresses, nodes) = start_nodes(count).await;
+        let coordinator = FakeCoordinator::start(view_of(1, &addresses)).await;
+        let routes = Routes::with_patience(
+            view_of(1, &addresses),
+            &coordinator.address,
+            Duration::from_millis(500),
+        );
+        let router = start_router(routes.clone()).await;
+        Cluster {
+            addresses,
+            nodes,
+            coordinator,
+            routes,
+            router,
+        }
     }
 
     async fn call(client: &mut Client, words: &[&str]) -> Frame {
@@ -198,27 +494,52 @@ mod tests {
         Frame::Bulk(text.as_bytes().to_vec())
     }
 
+    fn ok() -> Frame {
+        Frame::Simple("OK".into())
+    }
+
+    /// A key that `owner` owns under `view`.
+    fn key_owned_by(view: &View, owner: &str) -> String {
+        (0..)
+            .map(|i| format!("key:{i}"))
+            .find(|key| view.ring.owner(key.as_bytes()) == Some(owner))
+            .unwrap()
+    }
+
+    /// An address where nothing is listening.
+    async fn dead_address() -> String {
+        free_listener().await.1 // the listener is dropped, so the port is closed
+    }
+
+    /// Two clients may catch up at once and the slower one may bring back an
+    /// older view; it must not replace the newer one.
+    #[test]
+    fn the_router_view_only_moves_forward() {
+        let routes = Routes::new(view_of(3, &[]), "127.0.0.1:1");
+        routes.offer(view_of(2, &["127.0.0.1:7001".to_string()]));
+        assert_eq!(*routes.current(), view_of(3, &[]));
+        routes.offer(view_of(4, &[]));
+        assert_eq!(routes.current().epoch, 4);
+    }
+
     #[tokio::test]
     async fn each_key_is_stored_only_on_its_owner() {
-        let (nodes, router) = start_cluster().await;
-        let ring = Ring::new(&nodes, 50);
-        let mut client = connect(&router).await;
+        let cluster = start_cluster(3).await;
+        let view = view_of(1, &cluster.addresses);
+        let mut client = connect(&cluster.router).await;
 
         let keys: Vec<String> = (0..60).map(|i| format!("key:{i}")).collect();
         for key in &keys {
-            assert_eq!(
-                call(&mut client, &["SET", key, "v"]).await,
-                Frame::Simple("OK".into())
-            );
+            assert_eq!(call(&mut client, &["SET", key, "v"]).await, ok());
         }
 
-        let mut used = std::collections::HashSet::new();
+        let mut used = HashSet::new();
         for key in &keys {
-            let owner = ring.owner(key.as_bytes()).unwrap();
+            let owner = view.ring.owner(key.as_bytes()).unwrap();
             used.insert(owner.to_string());
             // The other nodes don't even admit to knowing the key.
             let moved = Frame::Error(format!("MOVED 1 {owner}"));
-            for node in &nodes {
+            for node in &cluster.addresses {
                 let expected = if node == owner {
                     bulk("v")
                 } else {
@@ -235,8 +556,8 @@ mod tests {
 
     #[tokio::test]
     async fn reads_come_back_through_the_router() {
-        let (_, router) = start_cluster().await;
-        let mut client = connect(&router).await;
+        let cluster = start_cluster(3).await;
+        let mut client = connect(&cluster.router).await;
 
         call(&mut client, &["SET", "name", "Ada"]).await;
         assert_eq!(call(&mut client, &["GET", "name"]).await, bulk("Ada"));
@@ -257,15 +578,15 @@ mod tests {
 
     #[tokio::test]
     async fn exists_adds_up_answers_from_every_node() {
-        let (nodes, router) = start_cluster().await;
-        let ring = Ring::new(&nodes, 50);
-        let mut client = connect(&router).await;
+        let cluster = start_cluster(3).await;
+        let view = view_of(1, &cluster.addresses);
+        let mut client = connect(&cluster.router).await;
 
         // Find keys owned by at least two different nodes.
         let keys: Vec<String> = (0..20).map(|i| format!("k{i}")).collect();
-        let owners: std::collections::HashSet<_> = keys
+        let owners: HashSet<_> = keys
             .iter()
-            .map(|k| ring.owner(k.as_bytes()).unwrap())
+            .map(|k| view.ring.owner(k.as_bytes()).unwrap())
             .collect();
         assert!(owners.len() > 1);
 
@@ -281,7 +602,8 @@ mod tests {
     #[tokio::test]
     async fn ping_and_select_are_answered_by_the_router() {
         // No nodes at all: the router must still answer these itself.
-        let router = start_router(&[]).await;
+        let coordinator = FakeCoordinator::start(view_of(1, &[])).await;
+        let router = start_router(Routes::new(view_of(1, &[]), &coordinator.address)).await;
         let mut client = connect(&router).await;
 
         assert_eq!(
@@ -289,10 +611,7 @@ mod tests {
             Frame::Simple("PONG".into())
         );
         assert_eq!(call(&mut client, &["PING", "hi"]).await, bulk("hi"));
-        assert_eq!(
-            call(&mut client, &["SELECT", "0"]).await,
-            Frame::Simple("OK".into())
-        );
+        assert_eq!(call(&mut client, &["SELECT", "0"]).await, ok());
         assert_eq!(
             call(&mut client, &["SELECT", "3"]).await,
             Frame::Error("ERR SELECT is not allowed in cluster mode".into())
@@ -305,13 +624,17 @@ mod tests {
 
     #[tokio::test]
     async fn errors_are_passed_back_to_the_client() {
-        let (_, router) = start_cluster().await;
-        let mut client = connect(&router).await;
+        let cluster = start_cluster(3).await;
+        let mut client = connect(&cluster.router).await;
 
         // Caught by the router itself.
         assert_eq!(
             call(&mut client, &["FLY"]).await,
             Frame::Error("ERR unknown command 'FLY'".into())
+        );
+        assert_eq!(
+            call(&mut client, &["CLUSTER", "VIEW"]).await,
+            Frame::Error("ERR unknown command 'CLUSTER'".into())
         );
         // Sent back by the node.
         call(&mut client, &["SET", "name", "Ada"]).await;
@@ -324,18 +647,277 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unreachable_node_gives_an_error_not_a_hang() {
-        // Grab a free port, then close it, so nothing is listening there.
-        let dead = {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap().to_string()
-        };
-        let router = start_router(&[dead]).await;
+    async fn an_unreachable_node_still_in_the_ring_gives_an_error_not_a_hang() {
+        let dead = vec![dead_address().await];
+        let coordinator = FakeCoordinator::start(view_of(1, &dead)).await;
+        let router = start_router(Routes::new(view_of(1, &dead), &coordinator.address)).await;
         let mut client = connect(&router).await;
 
         let Frame::Error(message) = call(&mut client, &["GET", "k"]).await else {
             panic!("expected an error");
         };
         assert!(message.starts_with("ERR cannot reach node"), "{message}");
+    }
+
+    /// The main case: a node leaves the ring, the nodes and coordinator move
+    /// to epoch 2, and the router is still at epoch 1.
+    #[tokio::test]
+    async fn a_stale_router_catches_up_when_refused() {
+        let cluster = start_cluster(3).await;
+        let old = view_of(1, &cluster.addresses);
+        let new = view_of(2, &cluster.addresses[..2]);
+        for node in &cluster.nodes {
+            node.set_view(new.clone()).unwrap();
+        }
+        cluster.coordinator.set(new.clone());
+
+        // The router thinks the third node owns this key, but it no longer does.
+        let key = key_owned_by(&old, &cluster.addresses[2]);
+        let mut client = connect(&cluster.router).await;
+        assert_eq!(call(&mut client, &["SET", &key, "v"]).await, ok());
+        assert_eq!(cluster.routes.current().epoch, 2);
+
+        // It landed on the key's new owner.
+        let owner = new.ring.owner(key.as_bytes()).unwrap();
+        assert_eq!(
+            call(&mut connect(owner).await, &["GET", &key]).await,
+            bulk("v")
+        );
+        assert_eq!(call(&mut client, &["GET", &key]).await, bulk("v"));
+    }
+
+    /// The nodes are already at epoch 2 but the coordinator hasn't said so
+    /// yet. The router catches up from the node that refused it.
+    #[tokio::test]
+    async fn catches_up_from_the_node_even_if_the_coordinator_is_behind() {
+        let cluster = start_cluster(3).await;
+        let old = view_of(1, &cluster.addresses);
+        let new = view_of(2, &cluster.addresses[..2]);
+        for node in &cluster.nodes {
+            node.set_view(new.clone()).unwrap();
+        }
+
+        let key = key_owned_by(&old, &cluster.addresses[2]);
+        let mut client = connect(&cluster.router).await;
+        assert_eq!(call(&mut client, &["SET", &key, "v"]).await, ok());
+        assert_eq!(cluster.routes.current().epoch, 2);
+        let owner = new.ring.owner(key.as_bytes()).unwrap();
+        assert_eq!(
+            call(&mut connect(owner).await, &["GET", &key]).await,
+            bulk("v")
+        );
+    }
+
+    /// The router is ahead of a node (the node hasn't installed the new view
+    /// yet): the router waits and retries until the node catches up.
+    #[tokio::test]
+    async fn retries_a_node_that_is_behind_until_it_catches_up() {
+        let cluster = start_cluster(3).await;
+        let (extra_listener, extra) = free_listener().await;
+        let extra_node = Node::new(&extra); // epoch 0: owns nothing yet
+        tokio::spawn(server::run(extra_listener, extra_node.clone()));
+
+        let mut everyone = cluster.addresses.clone();
+        everyone.push(extra.clone());
+        let new = view_of(2, &everyone);
+        cluster.coordinator.set(new.clone());
+        for node in &cluster.nodes {
+            node.set_view(new.clone()).unwrap();
+        }
+        let key = key_owned_by(&new, &extra);
+        // The router (at epoch 1) asks the key's old owner, which refuses and
+        // names the extra node. The router catches up to epoch 2 and asks the
+        // extra node, which refuses (it's at epoch 0) until this runs.
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            extra_node.set_view(new).unwrap();
+        });
+
+        let mut client = connect(&cluster.router).await;
+        let started = Instant::now();
+        assert_eq!(call(&mut client, &["SET", &key, "v"]).await, ok());
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        late.await.unwrap();
+    }
+
+    /// Many clients refused at the same moment: they all catch up, and none
+    /// of them needs the coordinator to do it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn catching_up_does_not_load_the_coordinator() {
+        let cluster = start_cluster(3).await;
+        let old = view_of(1, &cluster.addresses);
+        let new = view_of(2, &cluster.addresses[..2]);
+        for node in &cluster.nodes {
+            node.set_view(new.clone()).unwrap();
+        }
+        cluster.coordinator.set(new);
+
+        let moving: Vec<String> = (0..)
+            .map(|i| format!("key:{i}"))
+            .filter(|key| old.ring.owner(key.as_bytes()) == Some(&cluster.addresses[2]))
+            .take(50)
+            .collect();
+        let mut clients = Vec::new();
+        for key in moving {
+            let router = cluster.router.clone();
+            clients.push(tokio::spawn(async move {
+                let mut client = connect(&router).await;
+                call(&mut client, &["SET", &key, "v"]).await
+            }));
+        }
+        for client in clients {
+            assert_eq!(client.await.unwrap(), ok());
+        }
+        assert_eq!(cluster.routes.current().epoch, 2);
+        assert_eq!(cluster.coordinator.asked.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    /// When the router does need the coordinator (here: the ring is empty,
+    /// so every command makes it check whether nodes have joined since), it
+    /// reuses one connection. A new connection per question used up every
+    /// free local port under redis-benchmark.
+    #[tokio::test]
+    async fn the_coordinator_is_asked_over_one_connection() {
+        let coordinator = FakeCoordinator::start(view_of(1, &[])).await;
+        let router = start_router(Routes::new(view_of(1, &[]), &coordinator.address)).await;
+        let mut client = connect(&router).await;
+        for _ in 0..20 {
+            call(&mut client, &["GET", "k"]).await;
+        }
+        assert_eq!(coordinator.asked.load(AtomicOrdering::SeqCst), 20);
+        assert_eq!(coordinator.connections.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    /// A router that started while the cluster was empty notices when nodes
+    /// join, without being told.
+    #[tokio::test]
+    async fn a_router_that_started_empty_finds_new_nodes() {
+        let (addresses, _) = start_nodes(2).await;
+        let coordinator = FakeCoordinator::start(view_of(0, &[])).await;
+        let router = start_router(Routes::new(view_of(0, &[]), &coordinator.address)).await;
+        let mut client = connect(&router).await;
+        assert_eq!(
+            call(&mut client, &["SET", "k", "v"]).await,
+            Frame::Error("ERR the cluster has no storage nodes".into())
+        );
+        coordinator.set(view_of(1, &addresses));
+        assert_eq!(call(&mut client, &["SET", "k", "v"]).await, ok());
+    }
+
+    #[tokio::test]
+    async fn gives_up_if_refusals_never_end() {
+        let cluster = start_cluster(2).await;
+        // Both nodes now say the other one owns everything... which can't
+        // happen in a real cluster, but shows the router doesn't loop forever.
+        let (a, b) = (&cluster.addresses[0], &cluster.addresses[1]);
+        cluster.nodes[0]
+            .set_view(view_of(5, std::slice::from_ref(b)))
+            .unwrap();
+        cluster.nodes[1]
+            .set_view(view_of(5, std::slice::from_ref(a)))
+            .unwrap();
+
+        let mut client = connect(&cluster.router).await;
+        let started = Instant::now();
+        let Frame::Error(message) = call(&mut client, &["SET", "k", "v"]).await else {
+            panic!("expected an error");
+        };
+        assert!(message.starts_with("TRYAGAIN"), "{message}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn exists_catches_up_too() {
+        let cluster = start_cluster(3).await;
+        let mut client = connect(&cluster.router).await;
+        let keys: Vec<String> = (0..30).map(|i| format!("k{i}")).collect();
+        for key in &keys {
+            call(&mut client, &["SET", key, "v"]).await;
+        }
+
+        // The third node leaves and the router hasn't heard. (There's no
+        // migration in this test, so the third node's keys are simply gone.)
+        let new = view_of(2, &cluster.addresses[..2]);
+        for node in &cluster.nodes {
+            node.set_view(new.clone()).unwrap();
+        }
+        cluster.coordinator.set(new.clone());
+        let surviving = keys
+            .iter()
+            .filter(|k| {
+                view_of(1, &cluster.addresses).ring.owner(k.as_bytes())
+                    != Some(&cluster.addresses[2])
+            })
+            .count();
+
+        let mut words = vec!["EXISTS"];
+        words.extend(keys.iter().map(String::as_str));
+        assert_eq!(
+            call(&mut client, &words).await,
+            Frame::Integer(surviving as i64)
+        );
+        assert_eq!(cluster.routes.current().epoch, 2);
+    }
+
+    /// A node that was removed and then shut down: the router can't reach
+    /// it, learns that it has left the ring, and goes to the new owner.
+    #[tokio::test]
+    async fn a_removed_node_that_is_gone_is_routed_around() {
+        let (addresses, nodes) = start_nodes(2).await;
+        let gone = dead_address().await;
+        let mut all = addresses.clone();
+        all.push(gone.clone());
+        let old = view_of(1, &all);
+        // The live nodes and the coordinator are at epoch 2, without it.
+        let new = view_of(2, &addresses);
+        for node in &nodes {
+            node.set_view(new.clone()).unwrap();
+        }
+        let coordinator = FakeCoordinator::start(new).await;
+        let routes = Routes::new(old.clone(), &coordinator.address);
+        let router = start_router(routes.clone()).await;
+
+        let key = key_owned_by(&old, &gone);
+        let mut client = connect(&router).await;
+        assert_eq!(call(&mut client, &["SET", &key, "v"]).await, ok());
+        assert_eq!(routes.current().epoch, 2);
+    }
+
+    /// Like above, but the connection breaks after the command was sent.
+    /// If the node is still in the ring, the router must NOT resend it.
+    #[tokio::test]
+    async fn a_lost_connection_is_retried_only_if_the_node_left_the_ring() {
+        // A "node" that reads one command and hangs up without answering.
+        let (listener, flaky) = free_listener().await;
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut connection = Connection::new(socket);
+                let _ = connection.read_frame().await;
+            }
+        });
+        let (live, _) = start_nodes(1).await;
+        let both = view_of(1, &[live[0].clone(), flaky.clone()]);
+        let key = key_owned_by(&both, &flaky);
+
+        // Still in the ring: an error, not a retry.
+        let coordinator = FakeCoordinator::start(both.clone()).await;
+        let router = start_router(Routes::new(both.clone(), &coordinator.address)).await;
+        let mut client = connect(&router).await;
+        let Frame::Error(message) = call(&mut client, &["RPUSH", &key, "x"]).await else {
+            panic!("expected an error");
+        };
+        assert!(message.starts_with("ERR lost connection"), "{message}");
+
+        // Gone from the ring (the live node knows): retried on the new owner.
+        let without = view_of(2, &live);
+        let mut admin = connect(&live[0]).await;
+        let set = crate::internal::Internal::SetView(without.clone()).to_words();
+        assert_eq!(admin.call(set).await.unwrap(), ok());
+        coordinator.set(without);
+        assert_eq!(
+            call(&mut client, &["RPUSH", &key, "x"]).await,
+            Frame::Integer(1)
+        );
     }
 }

@@ -53,6 +53,6 @@ async fn run(args: Args) -> std::io::Result<()> {
         view.ring.nodes().count()
     );
 
-    router::run(listener, view.ring).await;
+    router::run(listener, router::Routes::new(view, args.coordinator)).await;
     Ok(())
 }

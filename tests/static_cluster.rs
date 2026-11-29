@@ -40,7 +40,8 @@ async fn start_cluster() -> String {
 
     let view = view::fetch(&coordinator_address).await.unwrap();
     let (listener, address) = free_listener().await;
-    tokio::spawn(router::run(listener, view.ring));
+    let routes = router::Routes::new(view, coordinator_address);
+    tokio::spawn(router::run(listener, routes));
     address
 }
 
