@@ -228,10 +228,18 @@ impl Session {
                     // left the ring, it can't have run this command, and
                     // trying its new owner can't apply it twice. If the node
                     // is still in the ring, we can't tell, so we give up.
+                    //
+                    // This relies on a removed node sending every reply
+                    // before it exits. A node that ran a command, then lost
+                    // the key to a new view and exited before replying, would
+                    // make us run that command a second time on the new
+                    // owner. Shutting down after remove-node must wait for
+                    // those replies.
                     self.routes.refresh().await;
                     if self.routes.current().ring.contains(&node) {
                         return failure.into_frame();
                     }
+                    // It has left the ring: try the key's new owner.
                     failure.into_frame()
                 }
             };

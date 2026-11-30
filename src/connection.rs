@@ -10,7 +10,19 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// How much room to make in the buffer before each read.
-const READ_SIZE: usize = 64 * 1024;
+///
+/// Small on purpose. A router holds thousands of connections and most of them
+/// only ever carry short commands. The first write into a buffer brings a
+/// whole memory page (16 KiB on Apple silicon) into use, so a 64 KiB buffer
+/// costs 16 KiB per connection, while several 4 KiB buffers share one page.
+/// A big frame still arrives quickly: `Vec` at least doubles its capacity
+/// when it grows, so each read can take more than the last.
+const READ_SIZE: usize = 4 * 1024;
+
+/// A buffer that grew past this for a big frame is given back once the
+/// frame has been taken out, so that one large LRANGE doesn't keep a
+/// connection's memory high for as long as it stays open.
+const KEEP_AT_MOST: usize = 64 * 1024;
 
 pub struct Connection {
     socket: TcpStream,
@@ -43,6 +55,13 @@ impl Connection {
                 match parser::parse(&self.buffer) {
                     Ok(Some((frame, used))) => {
                         self.buffer.drain(..used);
+                        // The next frame may already be waiting behind this
+                        // one, so shrink rather than start a new buffer.
+                        if self.buffer.capacity() > KEEP_AT_MOST
+                            && self.buffer.len() <= KEEP_AT_MOST
+                        {
+                            self.buffer.shrink_to(KEEP_AT_MOST);
+                        }
                         return Ok(Some(frame));
                     }
                     // Can't happen if the scanner is right, and is harmless if
@@ -70,5 +89,66 @@ impl Connection {
 
     pub async fn write_frame(&mut self, frame: &Frame) -> io::Result<()> {
         self.socket.write_all(&frame.encode()).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// Our end of a TCP connection, and a task that writes `bytes` into the
+    /// other end in one go (from a task of its own, since a big write only
+    /// finishes once we have read most of it).
+    async fn receive(bytes: Vec<u8>) -> Connection {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut theirs = TcpStream::connect(address).await.unwrap();
+            theirs.write_all(&bytes).await.unwrap();
+        });
+        let (ours, _) = listener.accept().await.unwrap();
+        Connection::new(ours)
+    }
+
+    fn bulk(size: usize) -> Frame {
+        Frame::Bulk(vec![b'x'; size])
+    }
+
+    #[tokio::test]
+    async fn reads_many_frames_sent_together() {
+        // Far more than one read's worth, like a pipelining client sends.
+        let frames: Vec<Frame> = (0..2000).map(Frame::Integer).collect();
+        let bytes = frames.iter().flat_map(Frame::encode).collect();
+        let mut connection = receive(bytes).await;
+
+        for frame in frames {
+            assert_eq!(connection.read_frame().await.unwrap(), Some(frame));
+        }
+        assert_eq!(connection.read_frame().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn reads_a_frame_much_bigger_than_one_read() {
+        let mut connection = receive(bulk(3_000_000).encode()).await;
+        assert_eq!(
+            connection.read_frame().await.unwrap(),
+            Some(bulk(3_000_000))
+        );
+    }
+
+    #[tokio::test]
+    async fn gives_back_the_room_a_big_frame_needed() {
+        let mut bytes = bulk(1_000_000).encode();
+        bytes.extend(bulk(10).encode());
+        let mut connection = receive(bytes).await;
+
+        assert_eq!(
+            connection.read_frame().await.unwrap(),
+            Some(bulk(1_000_000))
+        );
+        assert!(connection.buffer.capacity() <= KEEP_AT_MOST);
+        // ...and the connection still works afterwards.
+        assert_eq!(connection.read_frame().await.unwrap(), Some(bulk(10)));
     }
 }

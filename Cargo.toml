@@ -4,7 +4,20 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-tokio = { version = "1.54.1", features = ["full"] }
-clap = { version = "4.6.7", features = ["derive"] }
+# Only the parts of tokio we use: the multi-threaded runtime, TCP, buffered
+# reads and writes, timers, an async mutex, and #[tokio::main] / #[tokio::test].
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+# Plain-text help and errors (no colour support, which pulls in five crates).
+clap = { version = "4.6.7", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 rlimit = "0.12.0"
+
+# Debug info is most of what a debug build writes to disk. Keep line numbers
+# for our own code (so panics and backtraces still point at the right line)
+# and none for dependencies. For stepping through code in a debugger, switch
+# `debug` back to true.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
