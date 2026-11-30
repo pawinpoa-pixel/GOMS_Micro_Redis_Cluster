@@ -12,19 +12,9 @@ use tokio::net::{TcpListener, TcpStream};
 
 /// Accepts clients on `listener` forever. Every client shares `node`.
 pub async fn run(listener: TcpListener, node: Node) {
-    loop {
-        let (socket, addr) = net::accept(&listener).await;
-
-        // One task per client, so a slow client never blocks the others.
-        // (We don't log every connect and disconnect: each router opens a
-        // connection per client, so under load that would be thousands of lines.)
-        let node = node.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle_client(socket, node).await {
-                eprintln!("client {addr} error: {e}");
-            }
-        });
-    }
+    // (We don't log every connect and disconnect: each router opens a
+    // connection per client, so under load that would be thousands of lines.)
+    net::serve(listener, node, handle_client).await
 }
 
 /// Reads commands one at a time and answers each one.

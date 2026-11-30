@@ -1,7 +1,8 @@
 //! The coordinator: keeps the authoritative view of the cluster.
 //!
 //! For now the view is fixed when the coordinator starts. Membership changes
-//! (add-node, remove-node) come in later stages.
+//! (add-node, remove-node) come in later stages. It also answers cluster-ctl's
+//! `CLUSTER STATUS`, by asking each storage node how many keys it holds.
 //!
 //! Who learns about a view, and in what order, matters: the coordinator only
 //! hands a view to routers after every storage node in it has installed it.
@@ -14,6 +15,7 @@ use crate::frame::Frame;
 use crate::internal::{self, Internal};
 use crate::net;
 use crate::server::read_command;
+use crate::status::{NodeInfo, Status};
 use crate::view::View;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -22,6 +24,9 @@ use tokio::net::{TcpListener, TcpStream};
 
 /// How long to keep trying to reach a node (it may still be starting up).
 const PATIENCE: Duration = Duration::from_secs(10);
+
+/// How long to wait for a node's reply to one command.
+const REPLY_PATIENCE: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct Coordinator {
@@ -44,10 +49,11 @@ impl Coordinator {
         self.view.lock().unwrap().clone()
     }
 
-    fn answer(&self, frame: Frame) -> Frame {
+    async fn answer(&self, frame: Frame) -> Frame {
         if internal::is_internal(&frame) {
             return match Internal::from_frame(frame) {
                 Ok(Internal::View) => self.view().to_frame(),
+                Ok(Internal::Status) => self.status().await.to_frame(),
                 Ok(_) => Frame::Error("ERR the coordinator doesn't take that command".into()),
                 Err(e) => e.into_frame(),
             };
@@ -61,6 +67,45 @@ impl Coordinator {
             Err(e) => e.into_frame(),
         }
     }
+
+    /// The epoch, and each storage node with how many keys it holds. The
+    /// nodes are asked at the same time, so one slow node doesn't add up.
+    pub async fn status(&self) -> Status {
+        let view = self.view();
+        let asks: Vec<_> = view
+            .ring
+            .nodes()
+            .map(|node| {
+                let node = node.to_string();
+                tokio::spawn(async move {
+                    let keys = key_count(&node).await;
+                    (node, keys)
+                })
+            })
+            .collect();
+        let mut nodes = Vec::new();
+        for ask in asks {
+            nodes.push(ask.await.expect("key_count doesn't panic"));
+        }
+        Status {
+            epoch: view.epoch,
+            vnodes: view.ring.vnodes(),
+            nodes,
+            change: None,
+        }
+    }
+}
+
+/// How many keys `node` holds, or why we couldn't find out.
+async fn key_count(node: &str) -> Result<u64, String> {
+    let mut client = Client::connect(node)
+        .await
+        .map_err(|e| format!("cannot reach it: {e}"))?;
+    let reply = client
+        .call_within(REPLY_PATIENCE, Internal::Info.to_words())
+        .await
+        .map_err(|e| e.to_string())?;
+    NodeInfo::from_frame(&reply).map(|info| info.keys)
 }
 
 /// Tells `node` about `view`.
@@ -75,7 +120,13 @@ async fn install(node: &str, view: &View) -> io::Result<()> {
         io::Error::new(e.kind(), message)
     })?;
 
-    let name = match client.call(Internal::MyId.to_words()).await? {
+    let not_answering = |e: io::Error| {
+        let message =
+            format!("storage node {node} did not answer ({e}): is something else listening there?");
+        io::Error::new(e.kind(), message)
+    };
+    let my_id = client.call_within(REPLY_PATIENCE, Internal::MyId.to_words());
+    let name = match my_id.await.map_err(not_answering)? {
         Frame::Bulk(name) => String::from_utf8_lossy(&name).into_owned(),
         other => format!("{other:?}"),
     };
@@ -86,9 +137,11 @@ async fn install(node: &str, view: &View) -> io::Result<()> {
         )));
     }
 
+    let set_view = Internal::SetView(view.clone()).to_words();
     match client
-        .call(Internal::SetView(view.clone()).to_words())
-        .await?
+        .call_within(REPLY_PATIENCE, set_view)
+        .await
+        .map_err(not_answering)?
     {
         Frame::Simple(ok) if ok == "OK" => Ok(()),
         other => Err(io::Error::other(format!(
@@ -100,21 +153,13 @@ async fn install(node: &str, view: &View) -> io::Result<()> {
 
 /// Answers routers and cluster-ctl on `listener` forever.
 pub async fn run(listener: TcpListener, coordinator: Coordinator) {
-    loop {
-        let (socket, addr) = net::accept(&listener).await;
-        let coordinator = coordinator.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle_client(socket, coordinator).await {
-                eprintln!("client {addr} error: {e}");
-            }
-        });
-    }
+    net::serve(listener, coordinator, handle_client).await
 }
 
 async fn handle_client(socket: TcpStream, coordinator: Coordinator) -> io::Result<()> {
     let mut connection = Connection::new(socket);
     while let Some(frame) = read_command(&mut connection).await? {
-        let reply = coordinator.answer(frame);
+        let reply = coordinator.answer(frame).await;
         connection.write_frame(&reply).await?;
     }
     Ok(())
@@ -191,8 +236,45 @@ mod tests {
         assert_eq!(coordinator.view().epoch, 1);
     }
 
-    #[test]
-    fn data_commands_are_turned_away() {
+    #[tokio::test]
+    async fn status_counts_each_nodes_keys() {
+        let (a, node_a) = start_node().await;
+        let (b, _) = start_node().await;
+        // A node in the ring that isn't running.
+        let gone = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().to_string()
+        };
+        let view = view_of(&[&a, &b]);
+        let coordinator = Coordinator::start(view.clone()).await.unwrap();
+        // Store 3 keys on node a: they must be keys it owns.
+        for key in (0..)
+            .map(|i| format!("k{i}"))
+            .filter(|key| view.ring.owner(key.as_bytes()) == Some(a.as_str()))
+            .take(3)
+        {
+            node_a.run(crate::command::Command::Set {
+                key: key.into_bytes(),
+                value: b"v".to_vec(),
+            });
+        }
+        *coordinator.view.lock().unwrap() = View {
+            epoch: 1,
+            ring: Ring::new([a.as_str(), b.as_str(), gone.as_str()], 30),
+        };
+
+        let status = coordinator.status().await;
+        assert_eq!(status.epoch, 1);
+        assert_eq!(status.vnodes, 30);
+        assert_eq!(status.change, None);
+        let counts: std::collections::HashMap<_, _> = status.nodes.into_iter().collect();
+        assert_eq!(counts[&a], Ok(3));
+        assert_eq!(counts[&b], Ok(0));
+        assert!(counts[&gone].is_err(), "{:?}", counts[&gone]);
+    }
+
+    #[tokio::test]
+    async fn data_commands_are_turned_away() {
         let coordinator = Coordinator {
             view: Arc::new(Mutex::new(View::empty())),
         };
@@ -205,15 +287,21 @@ mod tests {
             )
         };
         assert_eq!(
-            coordinator.answer(command(&["PING"])),
+            coordinator.answer(command(&["PING"])).await,
             Frame::Simple("PONG".into())
         );
         assert!(matches!(
-            coordinator.answer(command(&["GET", "k"])),
+            coordinator.answer(command(&["GET", "k"])).await,
             Frame::Error(e) if e.contains("send data commands to a router")
         ));
         assert!(matches!(
-            coordinator.answer(command(&["CLUSTER", "SETVIEW", "5", "1"])),
+            coordinator
+                .answer(command(&["CLUSTER", "SETVIEW", "5", "1"]))
+                .await,
+            Frame::Error(_)
+        ));
+        assert!(matches!(
+            coordinator.answer(command(&["CLUSTER", "INFO"])).await,
             Frame::Error(_)
         ));
     }

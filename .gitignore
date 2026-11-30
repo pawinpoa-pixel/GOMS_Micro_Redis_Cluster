@@ -18,3 +18,5 @@ target/
 
 # VS_Code Stuff
 .DS_Store
+# Logs and pid files of a running cluster (scripts/start-cluster.sh)
+/run/

@@ -1,2 +1,43 @@
-# GOMS_Micro_Redis_Cluster
+# Micro-Redis Cluster
 
+Micro-Redis (GOMS Mini 2) turned into a cluster: storage nodes hold the
+keys, spread over a consistent-hash ring with virtual nodes; routers speak
+RESP to clients and forward each command to the node that owns its key; a
+coordinator holds the authoritative ring. Each is a separate process, and
+they talk over TCP.
+
+Work in progress. Live add-node and remove-node come next; the plan for
+them is in [docs/migration.md](docs/migration.md).
+
+## Run it
+
+You need Rust (stable) and, to talk to the cluster, `redis-cli`.
+
+```bash
+scripts/start-cluster.sh
+```
+
+This builds the release binaries and starts three storage nodes
+(127.0.0.1:7401–7403), a coordinator (127.0.0.1:7400) and two routers
+(127.0.0.1:6379 and 6380) in the background. Logs and pid files go to `run/`.
+(The ports aren't the 7000s used in the assignment's example, because macOS's
+AirPlay Receiver listens on port 7000.)
+
+```bash
+redis-cli -p 6379 set name Ada
+redis-cli -p 6380 get name
+target/release/cluster-ctl status
+scripts/stop-cluster.sh
+```
+
+`scripts/start-node.sh` starts one more empty storage node and prints its
+address. This is what mrc-check's `--start-node` runs.
+
+## Test it
+
+```bash
+cargo test
+```
+
+This includes end-to-end tests that run the real binaries through the
+scripts above, on free ports.

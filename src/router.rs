@@ -120,16 +120,7 @@ impl Routes {
 
 /// Accepts clients on `listener` forever, routing their commands with `routes`.
 pub async fn run(listener: TcpListener, routes: Arc<Routes>) {
-    loop {
-        let (socket, addr) = net::accept(&listener).await;
-
-        let routes = routes.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle_client(socket, routes).await {
-                eprintln!("client {addr} error: {e}");
-            }
-        });
-    }
+    net::serve(listener, routes, handle_client).await
 }
 
 async fn handle_client(socket: TcpStream, routes: Arc<Routes>) -> io::Result<()> {

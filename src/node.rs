@@ -14,6 +14,7 @@ use crate::db::Db;
 use crate::execute::execute;
 use crate::frame::Frame;
 use crate::internal::Internal;
+use crate::status::NodeInfo;
 use crate::view::View;
 use std::cmp::Ordering;
 use std::sync::{Arc, Mutex};
@@ -129,6 +130,17 @@ impl Node {
                 Ok(()) => Frame::Simple("OK".into()),
                 Err(message) => Frame::Error(message),
             },
+            Internal::Info => self.info().to_frame(),
+            Internal::Status => {
+                Frame::Error("ERR this is a storage node: ask the coordinator for STATUS".into())
+            }
+        }
+    }
+
+    pub fn info(&self) -> NodeInfo {
+        let state = self.state.lock().unwrap();
+        NodeInfo {
+            keys: state.db.key_count() as u64,
         }
     }
 
@@ -284,6 +296,15 @@ mod tests {
         assert_eq!(node.run_internal(Internal::MyId), Frame::Bulk(bytes(ME)));
         assert_eq!(node.run_internal(Internal::SetView(view(1, &[ME]))), ok());
         assert_eq!(node.run_internal(Internal::View), view(1, &[ME]).to_frame());
+        node.run(set("k", "v"));
+        assert_eq!(
+            node.run_internal(Internal::Info),
+            NodeInfo { keys: 1 }.to_frame()
+        );
+        assert!(matches!(
+            node.run_internal(Internal::Status),
+            Frame::Error(_)
+        ));
         assert!(matches!(
             node.run_internal(Internal::SetView(view(0, &[]))),
             Frame::Error(_)

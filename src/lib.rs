@@ -12,4 +12,5 @@ pub mod parser;
 pub mod ring;
 pub mod router;
 pub mod server;
+pub mod status;
 pub mod view;

@@ -16,7 +16,7 @@ struct Args {
     addr: String,
 
     /// The coordinator's address (host:port). The router gets the ring from it.
-    #[arg(long, default_value = "127.0.0.1:7000")]
+    #[arg(long, default_value = "127.0.0.1:7400")]
     coordinator: String,
 }
 

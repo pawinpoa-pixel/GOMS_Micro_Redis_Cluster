@@ -119,6 +119,11 @@ impl Db {
         }
     }
 
+    /// How many keys the database holds (for `cluster-ctl status`).
+    pub fn key_count(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Counts how many of `keys` exist. A key listed twice counts twice.
     pub fn count_existing(&self, keys: &[Vec<u8>]) -> usize {
         keys.iter()

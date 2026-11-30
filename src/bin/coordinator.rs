@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 #[command(version, about)]
 struct Args {
     /// Address to listen on for routers and cluster-ctl (host:port).
-    #[arg(long, default_value = "127.0.0.1:7000")]
+    #[arg(long, default_value = "127.0.0.1:7400")]
     addr: String,
 
     /// A storage node in the cluster at the start, by the address it was

@@ -9,6 +9,7 @@ use crate::client::Client;
 use crate::frame::Frame;
 use crate::ring::Ring;
 use std::io;
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct View {
@@ -84,7 +85,9 @@ impl View {
 /// Asks the process at `address` (the coordinator, or a storage node) for its view.
 pub async fn fetch(address: &str) -> io::Result<View> {
     let mut client = Client::connect(address).await?;
-    let reply = client.call(["CLUSTER", "VIEW"]).await?;
+    let reply = client
+        .call_within(Duration::from_secs(2), ["CLUSTER", "VIEW"])
+        .await?;
     View::from_frame(reply).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 

@@ -7,6 +7,7 @@
 use crate::connection::Connection;
 use crate::frame::Frame;
 use std::io;
+use std::time::Duration;
 use tokio::net::{TcpStream, ToSocketAddrs};
 
 pub struct Client {
@@ -38,6 +39,27 @@ impl Client {
             .map(|word| Frame::Bulk(word.as_ref().to_vec()))
             .collect();
         self.send(&Frame::Array(command)).await
+    }
+
+    /// Like `call`, but gives up with a `TimedOut` error if no reply comes
+    /// within `patience`. Then drop the client: the reply may still arrive
+    /// later, and would be taken as the answer to the next command.
+    ///
+    /// For talking to a process that may not be ours at all: on macOS, for
+    /// example, AirPlay Receiver accepts connections on port 7000 and never
+    /// answers RESP.
+    pub async fn call_within<I, W>(&mut self, patience: Duration, words: I) -> io::Result<Frame>
+    where
+        I: IntoIterator<Item = W>,
+        W: AsRef<[u8]>,
+    {
+        match tokio::time::timeout(patience, self.call(words)).await {
+            Ok(reply) => reply,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no reply within {patience:?}"),
+            )),
+        }
     }
 
     /// Sends any frame and returns the reply.
@@ -100,6 +122,21 @@ mod tests {
             client.call(["FLY"]).await.unwrap(),
             Frame::Error("ERR nope".into())
         );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_replies_is_given_up_on() {
+        // Accepts the connection, then says nothing.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let silent = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let mut client = Client::connect(address).await.unwrap();
+        let error = client
+            .call_within(std::time::Duration::from_millis(100), ["PING"])
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        drop(silent);
     }
 
     #[tokio::test]

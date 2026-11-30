@@ -11,7 +11,7 @@ use tokio::net::TcpListener;
 #[command(version, about)]
 struct Args {
     /// Address to listen on (host:port). This is also the node's name in the cluster.
-    #[arg(long, default_value = "127.0.0.1:7001")]
+    #[arg(long, default_value = "127.0.0.1:7401")]
     addr: String,
 }
 
