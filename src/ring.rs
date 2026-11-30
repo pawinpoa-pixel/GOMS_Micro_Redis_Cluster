@@ -77,11 +77,12 @@ impl Ring {
 
     /// The node that owns `key`, or `None` if the ring has no nodes.
     pub fn owner(&self, key: &[u8]) -> Option<&str> {
-        self.owner_of_position(key_position(key))
+        self.owner_at(key_position(key))
     }
 
-    /// The node at the first point at or after `position`, wrapping around.
-    fn owner_of_position(&self, position: u64) -> Option<&str> {
+    /// The node that owns `position`: the node at the first point at or after
+    /// it, wrapping around.
+    pub fn owner_at(&self, position: u64) -> Option<&str> {
         let first_at_or_after = self.points.partition_point(|&(p, _)| p < position);
         let (_, node) = self
             .points
@@ -100,6 +101,11 @@ impl Ring {
     pub fn without_node(&self, node: &str) -> Ring {
         let nodes = self.nodes.iter().filter(|n| *n != node);
         Ring::new(nodes.cloned(), self.vnodes)
+    }
+
+    /// Where the virtual nodes sit, in order around the ring.
+    pub fn points(&self) -> impl Iterator<Item = u64> + '_ {
+        self.points.iter().map(|&(position, _)| position)
     }
 
     pub fn contains(&self, node: &str) -> bool {
@@ -185,19 +191,16 @@ mod tests {
         let (first_position, first_node) = ring.points[0];
         let first_owner = Some(ring.node_list[first_node].as_str());
 
-        assert_eq!(ring.owner_of_position(u64::MAX), first_owner);
-        assert_eq!(ring.owner_of_position(0), first_owner);
-        assert_eq!(ring.owner_of_position(first_position), first_owner);
+        assert_eq!(ring.owner_at(u64::MAX), first_owner);
+        assert_eq!(ring.owner_at(0), first_owner);
+        assert_eq!(ring.owner_at(first_position), first_owner);
     }
 
     #[test]
     fn a_key_on_a_point_belongs_to_that_point() {
         let ring = Ring::new([A, B, C], 10);
         for &(position, node) in &ring.points {
-            assert_eq!(
-                ring.owner_of_position(position),
-                Some(ring.node_list[node].as_str())
-            );
+            assert_eq!(ring.owner_at(position), Some(ring.node_list[node].as_str()));
         }
     }
 

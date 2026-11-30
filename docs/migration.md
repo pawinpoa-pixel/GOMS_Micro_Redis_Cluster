@@ -1,9 +1,12 @@
 # Moving keys: the migration design
 
-This is the plan for `cluster-ctl add-node` and `remove-node`, written
-before any of it is built. It says which messages are sent, in what order,
-and why no acknowledged write can be lost. The README will take its
-argument from here once the code exists.
+This is the plan for `cluster-ctl add-node` and `remove-node`. It was
+written before any of it was built, and says which messages are sent, in
+what order, and why no acknowledged write can be lost. add-node is now built
+(stage 8); the details settled while building it are listed in
+[Settled while building](#settled-while-building), and the steps below
+name the code that carries them out. The README will take its argument from
+here.
 
 ## What has to hold
 
@@ -75,8 +78,9 @@ Alongside its view (E, R), a node in a transition has:
 
 ## Who serves a key
 
-Every data command checks this under the node's one lock, before running.
-For key `k` at position `p`, on node Y in a transition:
+Every data command checks this under the node's one lock, before running
+(`State::refusal` in `src/node.rs`). For key `k` at position `p`, on node Y
+in a transition:
 
 | `owner_R(p)` | `owner_R′(p)` | Y does |
 |---|---|---|
@@ -94,11 +98,11 @@ All are RESP commands starting with `CLUSTER`, like the ones that exist now.
 
 | From → to | Command | Meaning |
 |---|---|---|
-| cluster-ctl → coordinator | `CLUSTER ADDNODE <addr>` / `CLUSTER REMOVENODE <addr>` | Make the change. Replies only once it has finished. A second change while one is running gets an error. |
+| cluster-ctl → coordinator | `CLUSTER ADDNODE <addr>` / `CLUSTER REMOVENODE <addr>` | Make the change. Replies only once it has finished, with how many keys moved. A second change while one is running gets an error. |
 | cluster-ctl → coordinator | `CLUSTER STATUS` | Exists already. Will also show the progress of a change. |
 | coordinator → every node | `CLUSTER BEGIN <view E+1>` | Start the transition: next = E+1, cursor 0, nothing received. The node must be at epoch E. |
-| coordinator → each source | `CLUSTER MIGRATE` | Move all your moving keys. Replies when done, with how many keys moved. |
-| source → destination | `CLUSTER IMPORT <source> <below> [<key> <value>]...` | Store these keys, then set `received_below[source] = below`. Replies OK once stored. |
+| coordinator → each source | `CLUSTER MIGRATE <E+1>` | Move all your moving keys for the change to E+1. Replies when done, with how many keys moved (0 if the node has already installed E+1). |
+| source → destination | `CLUSTER IMPORT <source> <below> [<key> <value>]...` | Store these keys, then set `received_below[source] = below`. Keys below the old `received_below[source]` are skipped (see below). Replies OK once stored. |
 | coordinator → every node | `CLUSTER SETVIEW <view E+1>` | Exists already. Ends the transition. A node refuses it if its own part isn't finished. |
 | node → router | `-ASK <node>` | "This key has left me; it is at (or on its way to) that node." |
 | node → router | `-TRYAGAIN ...` | "This key is on its way to me but hasn't arrived." |
@@ -107,17 +111,20 @@ All are RESP commands starting with `CLUSTER`, like the ones that exist now.
 
 1. cluster-ctl sends `CLUSTER ADDNODE N`. The coordinator refuses if another
    change is running.
-2. The coordinator checks that N is the node it says it is (`CLUSTER MYID`,
-   as at startup), and that it is fresh: epoch 0 and no keys
-   (`CLUSTER INFO`). An empty node can't bring back old data. Then it
-   installs the current view E on N (`CLUSTER SETVIEW`, as at startup), so
-   that N knows ring R too. N isn't in R, so it still owns nothing.
+2. The coordinator checks that N is fresh: epoch 0 (`CLUSTER VIEW`) and no
+   keys (`CLUSTER INFO`). An empty node can't bring back old data. Then it
+   checks that N is the node it says it is (`CLUSTER MYID`, as at startup)
+   and installs the current view E on N (`CLUSTER SETVIEW`), so that N knows
+   ring R too. N isn't in R, so it still owns nothing. If anything fails up
+   to here, nothing has changed, and the coordinator simply forgets the
+   change.
 3. It sends `CLUSTER BEGIN <E+1, R + N>` to every node, N included, and waits
    for all of them to answer. Nothing has moved yet, and with every cursor at
    0 each node serves exactly what it served under E. So it doesn't matter
    that nodes start the transition one at a time.
-4. It sends `CLUSTER MIGRATE` to every source (every old node) at once.
-   Each source runs this loop until it reaches the top of the ring:
+4. It sends `CLUSTER MIGRATE <E+1>` to every source (every old node) at
+   once. Each source runs this loop until it reaches the top of the ring
+   (`Node::migrate` in `src/node.rs`):
    1. Under its lock: take up to one batch of its moving keys at positions
       ≥ `sent_below` (say 100 keys or 1 MB). Remove them from its data. Set
       `sent_below` to just past the last position taken, or to "done" if
@@ -125,10 +132,64 @@ All are RESP commands starting with `CLUSTER`, like the ones that exist now.
       taken together.
    2. Without the lock: send the batch to each destination in a
       `CLUSTER IMPORT` along with the new `sent_below`, and wait for OK.
-      (For add-node there is one destination.)
+      (For add-node there is one destination.) The destination stores it and
+      moves `received_below[S]` under its own lock (`Node::import`). Until
+      every destination has said OK, the source keeps the batch in memory
+      (`in_flight`), so the keys are never only "on the wire".
 5. When every source has answered, the coordinator sends
    `CLUSTER SETVIEW <E+1>` to every node. Then it starts handing out E+1,
    and replies OK to cluster-ctl.
+
+## Settled while building
+
+These came up while writing stage 8. None changes the argument above, but
+each is a decision about the protocol, so they are listed here.
+
+- **Every step is safe to repeat.** `BEGIN` again with the same view is
+  accepted (also once the node has already installed it); `SETVIEW` again
+  is accepted; `MIGRATE` names the epoch it is for, so a repeat after the
+  node has finished just answers 0. If a change fails after step 3, the
+  coordinator remembers it as unfinished, refuses any other change, and
+  running the same `ADDNODE` again carries on. `cluster-ctl status` says so.
+- **Sending an `IMPORT` twice is harmless.** If a source gets no reply (say
+  the connection broke), it can't tell whether the destination stored the
+  batch, so it sends it again. The destination stores only the keys at or
+  above its old `received_below[S]`: those below have already arrived, and
+  may have been written since, so overwriting them would lose writes. A
+  source retries a destination it can't reach for 30 s; after that its
+  `MIGRATE` fails, but the batch stays `in_flight`, so nothing is lost and
+  a later `MIGRATE` sends it again.
+- **A destination checks what it is sent.** An `IMPORT` is refused, with
+  nothing stored, if any key doesn't move from that source to this node, or
+  lies beyond the cursor it comes with, or if the cursor goes backwards.
+- **Only the right view ends a transition.** During a transition a node
+  takes no view but the one it is moving to, and only once its own part is
+  done: as a source, its cursor is at the end and nothing is in flight; as
+  a destination, every source's `received_below` is at the end.
+- **Batch size.** At most 100 keys or 1 MB per batch, set by
+  `storage-node --batch-keys`. A batch never splits the keys at one ring
+  position.
+- **During a change, `status` lists the nodes of the view being moved to**,
+  so the new node shows up with the keys it has received so far.
+
+## How it is tested
+
+- `src/node.rs` walks one source and one destination through a transition
+  a batch at a time, and after every batch checks that each moving key is
+  served by exactly one of them, with every write it was given.
+- `tests/migration.rs` runs nodes, a coordinator and two routers over TCP,
+  with eight clients writing (mostly `RPUSH`, so a lost or doubled write
+  shows for good) to keys that are about to move, while a node is added. It
+  then checks every acknowledged write, and that each key is on exactly its
+  new owner. The new node sits behind a proxy that slows down only `IMPORT`
+  traffic. On one machine an `IMPORT` nearly always arrives before a
+  command sent there by `ASK`, so without the slow link this test passed
+  even with the destination serving keys before they arrived.
+- To check that these tests can fail, three bugs were planted one at a
+  time: the destination serves a moving key before it arrives; the source
+  keeps serving a key it has taken out; the source stops serving only after
+  the `IMPORT` is confirmed ("copy, then delete"). Each made the end-to-end
+  test fail in every run.
 
 ## remove-node, step by step
 
@@ -271,9 +332,10 @@ wrong, so these are the assumptions the argument rests on:
 
 1. Each node runs every data command, and every change to its migration
    state (take, store, cursor), under its one lock.
-2. A source sends its `IMPORT`s to a destination over one connection, one at
-   a time, waiting for each OK. So `received_below` only ever grows, and
-   never passes `sent_below`.
+2. A source sends its `IMPORT`s to a destination one at a time, never
+   starting the next before the last is confirmed (a retry after a broken
+   connection resends the same one). So `received_below` only ever grows,
+   and never passes `sent_below`.
 3. The coordinator sends `MIGRATE` only after every node has answered
    `BEGIN`, and `SETVIEW E+1` only after every source has answered
    `MIGRATE`.
@@ -284,8 +346,8 @@ wrong, so these are the assumptions the argument rests on:
 
 ## How it will be built
 
-- **Stage 8:** the data ordered by position, the transition state and the
-  serving table on nodes, `BEGIN` / `MIGRATE` / `IMPORT`, `ASK` and
+- **Stage 8 (done):** the data ordered by position, the transition state
+  and the serving table on nodes, `BEGIN` / `MIGRATE` / `IMPORT`, `ASK` and
   `TRYAGAIN` in the router, and add-node in the coordinator. Tests drive a
   migration with traffic running and check every acknowledged write
   afterwards.

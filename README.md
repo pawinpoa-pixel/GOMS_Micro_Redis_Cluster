@@ -6,8 +6,10 @@ RESP to clients and forward each command to the node that owns its key; a
 coordinator holds the authoritative ring. Each is a separate process, and
 they talk over TCP.
 
-Work in progress. Live add-node and remove-node come next; the plan for
-them is in [docs/migration.md](docs/migration.md).
+Work in progress. A node can be added while the cluster is serving (see
+below); remove-node and `cluster-ctl add-node` / `remove-node` come next.
+How keys move without losing writes is in
+[docs/migration.md](docs/migration.md).
 
 ## Run it
 
@@ -31,7 +33,13 @@ scripts/stop-cluster.sh
 ```
 
 `scripts/start-node.sh` starts one more empty storage node and prints its
-address. This is what mrc-check's `--start-node` runs.
+address. This is what mrc-check's `--start-node` runs. To add it to the
+cluster (until `cluster-ctl add-node` exists), ask the coordinator directly;
+it answers once the keys have moved, with how many did:
+
+```bash
+redis-cli -p 7400 CLUSTER ADDNODE "$(scripts/start-node.sh | tail -1)"
+```
 
 ## Test it
 

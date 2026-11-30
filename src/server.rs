@@ -27,7 +27,7 @@ async fn handle_client(socket: TcpStream, node: Node) -> io::Result<()> {
     while let Some(frame) = read_command(&mut connection).await? {
         let reply = if internal::is_internal(&frame) {
             match Internal::from_frame(frame) {
-                Ok(command) => node.run_internal(command),
+                Ok(command) => node.run_internal(command).await,
                 Err(e) => e.into_frame(),
             }
         } else {

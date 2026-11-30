@@ -1,8 +1,11 @@
-//! The coordinator: keeps the authoritative view of the cluster.
+//! The coordinator: keeps the authoritative view of the cluster, and runs
+//! membership changes.
 //!
-//! For now the view is fixed when the coordinator starts. Membership changes
-//! (add-node, remove-node) come in later stages. It also answers cluster-ctl's
-//! `CLUSTER STATUS`, by asking each storage node how many keys it holds.
+//! The view it starts with is installed on every node. After that it changes
+//! only through `CLUSTER ADDNODE` (and, in a later stage, `REMOVENODE`), one
+//! change at a time, following `docs/migration.md`. It also answers
+//! cluster-ctl's `CLUSTER STATUS`, by asking each storage node how many keys
+//! it holds.
 //!
 //! Who learns about a view, and in what order, matters: the coordinator only
 //! hands a view to routers after every storage node in it has installed it.
@@ -31,6 +34,46 @@ const REPLY_PATIENCE: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 pub struct Coordinator {
     view: Arc<Mutex<View>>,
+    change: Arc<Mutex<Change>>,
+}
+
+/// The membership change underway, if any.
+#[derive(Debug, Clone, PartialEq)]
+enum Change {
+    Idle,
+    /// Running now. `what` says what it is, e.g. "adding 127.0.0.1:7411".
+    Running {
+        what: String,
+        next: View,
+    },
+    /// Started, then failed part way. Nodes may be in the middle of moving
+    /// keys, so no other change may start until this one is finished, by
+    /// running the same command again (every step is safe to repeat).
+    Stuck {
+        what: String,
+        next: View,
+        why: String,
+    },
+}
+
+/// Why a change failed, and whether it had already changed anything.
+struct Failed {
+    why: String,
+    started: bool,
+}
+
+impl Failed {
+    /// A failure before anything changed: the change can simply be dropped.
+    fn before_start(why: String) -> Failed {
+        Failed {
+            why,
+            started: false,
+        }
+    }
+
+    fn after_start(why: String) -> Failed {
+        Failed { why, started: true }
+    }
 }
 
 impl Coordinator {
@@ -40,9 +83,14 @@ impl Coordinator {
         for node in view.ring.nodes() {
             install(node, &view).await?;
         }
-        Ok(Coordinator {
+        Ok(Coordinator::with_view(view))
+    }
+
+    fn with_view(view: View) -> Coordinator {
+        Coordinator {
             view: Arc::new(Mutex::new(view)),
-        })
+            change: Arc::new(Mutex::new(Change::Idle)),
+        }
     }
 
     pub fn view(&self) -> View {
@@ -54,6 +102,10 @@ impl Coordinator {
             return match Internal::from_frame(frame) {
                 Ok(Internal::View) => self.view().to_frame(),
                 Ok(Internal::Status) => self.status().await.to_frame(),
+                Ok(Internal::AddNode(node)) => match self.add_node(&node).await {
+                    Ok(moved) => Frame::Integer(moved as i64),
+                    Err(why) => Frame::Error(why),
+                },
                 Ok(_) => Frame::Error("ERR the coordinator doesn't take that command".into()),
                 Err(e) => e.into_frame(),
             };
@@ -68,11 +120,133 @@ impl Coordinator {
         }
     }
 
+    /// Adds the fresh storage node `node` to the cluster, moving its share
+    /// of the keys onto it, and returns how many keys moved. Returns once
+    /// the change has finished. See "add-node, step by step" in
+    /// `docs/migration.md`; the steps are numbered as there.
+    pub async fn add_node(&self, node: &str) -> Result<u64, String> {
+        let view = self.view();
+        let next = View {
+            epoch: view.epoch + 1,
+            ring: view.ring.with_node(node),
+        };
+        let what = format!("adding {node}");
+
+        // 1. One change at a time.
+        let resuming = {
+            let mut change = self.change.lock().unwrap();
+            let resuming = match &*change {
+                Change::Running { what, .. } => {
+                    return Err(format!("ERR busy: {what} is still in progress"));
+                }
+                Change::Stuck { next: stuck, .. } if *stuck == next => true,
+                Change::Stuck { what, .. } => {
+                    return Err(format!(
+                        "ERR {what} did not finish: run that again to finish it first"
+                    ));
+                }
+                Change::Idle if view.ring.contains(node) => {
+                    return Err(format!("ERR {node} is already in the cluster"));
+                }
+                Change::Idle => false,
+            };
+            *change = Change::Running {
+                what: what.clone(),
+                next: next.clone(),
+            };
+            resuming
+        };
+
+        let result = self.carry_out_add(node, &view, &next, resuming).await;
+
+        let mut change = self.change.lock().unwrap();
+        match result {
+            Ok(moved) => {
+                *change = Change::Idle;
+                Ok(moved)
+            }
+            Err(Failed {
+                why,
+                started: false,
+            }) => {
+                *change = Change::Idle;
+                Err(why)
+            }
+            Err(Failed { why, started: true }) => {
+                *change = Change::Stuck {
+                    what: what.clone(),
+                    next,
+                    why: why.clone(),
+                };
+                Err(format!(
+                    "{why} ({what} is unfinished: run the same command again to finish it)"
+                ))
+            }
+        }
+    }
+
+    async fn carry_out_add(
+        &self,
+        node: &str,
+        view: &View,
+        next: &View,
+        resuming: bool,
+    ) -> Result<u64, Failed> {
+        // 2. Check it is the node it says it is, and fresh (an empty node can't
+        //    bring back old data). Then give it the current view, so that it
+        //    knows the ring too; it isn't in it, so it still owns nothing.
+        //    (When finishing a stuck change, it isn't fresh any more.)
+        if !resuming {
+            check_fresh(node).await.map_err(Failed::before_start)?;
+        }
+        install(node, view)
+            .await
+            .map_err(|e| Failed::before_start(format!("ERR {e}")))?;
+
+        // 3. Start the transition everywhere, and wait for every node.
+        let begin = Internal::Begin(next.clone()).to_words();
+        tell_all(next.ring.nodes(), &begin, Some(REPLY_PATIENCE))
+            .await
+            .map_err(Failed::after_start)?;
+
+        // 4. Every old node sends its moving keys, all at once. This takes as
+        //    long as it takes, so there is no time limit.
+        let migrate = Internal::Migrate(next.epoch).to_words();
+        let replies = tell_all(view.ring.nodes(), &migrate, None)
+            .await
+            .map_err(Failed::after_start)?;
+        let moved = replies
+            .iter()
+            .map(|reply| match reply {
+                Frame::Integer(sent) => *sent as u64,
+                _ => 0,
+            })
+            .sum();
+
+        // 5. End the transition everywhere, and only then hand out the new
+        //    view, so routers are never ahead of the nodes.
+        let set_view = Internal::SetView(next.clone()).to_words();
+        tell_all(next.ring.nodes(), &set_view, Some(REPLY_PATIENCE))
+            .await
+            .map_err(Failed::after_start)?;
+        *self.view.lock().unwrap() = next.clone();
+        Ok(moved)
+    }
+
     /// The epoch, and each storage node with how many keys it holds. The
     /// nodes are asked at the same time, so one slow node doesn't add up.
+    /// During a change, the nodes are those of the view it is moving to, so
+    /// a node being added shows up with the keys it has received so far.
     pub async fn status(&self) -> Status {
         let view = self.view();
-        let asks: Vec<_> = view
+        let (change, nodes_view) = match &*self.change.lock().unwrap() {
+            Change::Idle => (None, view.clone()),
+            Change::Running { what, next } => (Some(format!("{what}: moving keys")), next.clone()),
+            Change::Stuck { what, next, why } => {
+                (Some(format!("{what} did not finish: {why}")), next.clone())
+            }
+        };
+        let asks: Vec<_> = nodes_view
             .ring
             .nodes()
             .map(|node| {
@@ -91,9 +265,68 @@ impl Coordinator {
             epoch: view.epoch,
             vnodes: view.ring.vnodes(),
             nodes,
-            change: None,
+            change,
         }
     }
+}
+
+/// Fails unless `node` is a storage node with no view and no keys.
+async fn check_fresh(node: &str) -> Result<(), String> {
+    let mut client = Client::connect(node)
+        .await
+        .map_err(|e| format!("ERR cannot reach {node}: {e}"))?;
+    let mut ask = async |command: Internal| {
+        client
+            .call_within(REPLY_PATIENCE, command.to_words())
+            .await
+            .map_err(|e| format!("ERR {node} did not answer: {e}"))
+    };
+    let view = View::from_frame(ask(Internal::View).await?)
+        .map_err(|e| format!("ERR {node} is not a storage node? {e}"))?;
+    let info = NodeInfo::from_frame(&ask(Internal::Info).await?)
+        .map_err(|e| format!("ERR {node} is not a storage node? {e}"))?;
+    if view.epoch != 0 || info.keys != 0 {
+        return Err(format!(
+            "ERR {node} is not a fresh node (it is at epoch {} and holds {} keys): \
+             only an empty, newly started node can be added",
+            view.epoch, info.keys
+        ));
+    }
+    Ok(())
+}
+
+/// Sends `words` to every node in `nodes` at once, and waits for all the
+/// replies. Fails if any node can't be reached, doesn't answer within
+/// `patience` (if given), or answers with an error.
+async fn tell_all<'a>(
+    nodes: impl Iterator<Item = &'a str>,
+    words: &[Vec<u8>],
+    patience: Option<Duration>,
+) -> Result<Vec<Frame>, String> {
+    let tasks: Vec<_> = nodes
+        .map(|node| {
+            let (node, words) = (node.to_string(), words.to_vec());
+            tokio::spawn(async move {
+                let mut client = Client::connect(&node)
+                    .await
+                    .map_err(|e| format!("ERR cannot reach {node}: {e}"))?;
+                let reply = match patience {
+                    Some(patience) => client.call_within(patience, &words).await,
+                    None => client.call(&words).await,
+                };
+                match reply {
+                    Ok(Frame::Error(why)) => Err(format!("ERR {node} refused: {why}")),
+                    Ok(reply) => Ok(reply),
+                    Err(e) => Err(format!("ERR {node} did not answer: {e}")),
+                }
+            })
+        })
+        .collect();
+    let mut replies = Vec::new();
+    for task in tasks {
+        replies.push(task.await.expect("the task doesn't panic")?);
+    }
+    Ok(replies)
 }
 
 /// How many keys `node` holds, or why we couldn't find out.
@@ -275,9 +508,7 @@ mod tests {
 
     #[tokio::test]
     async fn data_commands_are_turned_away() {
-        let coordinator = Coordinator {
-            view: Arc::new(Mutex::new(View::empty())),
-        };
+        let coordinator = Coordinator::with_view(View::empty());
         let command = |words: &[&str]| {
             Frame::Array(
                 words

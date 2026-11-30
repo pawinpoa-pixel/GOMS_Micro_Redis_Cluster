@@ -6,6 +6,7 @@ pub mod db;
 pub mod execute;
 pub mod frame;
 pub mod internal;
+pub mod migration;
 pub mod net;
 pub mod node;
 pub mod parser;

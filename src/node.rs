@@ -1,23 +1,43 @@
 //! A storage node's state: its data and its view of the ring.
 //!
 //! Routers can be wrong about who owns a key, so the node checks for itself:
-//! it runs a command only if its own view says it owns the command's key, and
-//! otherwise refuses with a `MOVED` error.
+//! it runs a command only if its own state says it should serve the
+//! command's key, and otherwise refuses (see `Refusal`).
 //!
-//! The data and the view sit behind ONE lock, and each command holds it from
-//! the ownership check until it has finished. So a command and a change of
-//! view can never overlap: every command runs entirely under one view, and
-//! a node never answers for a key after its view says the key is gone.
+//! The data, the view and the state of a membership change all sit behind
+//! ONE lock, and each command holds it from the check until it has finished.
+//! So a command never overlaps a change of view or a batch of keys leaving or
+//! arriving: a refused command has not run, and every command that ran saw
+//! one consistent state. The argument that this loses no writes is in
+//! `docs/migration.md`; the comments here point to its parts.
 
+use crate::client::Client;
 use crate::command::Command;
-use crate::db::Db;
+use crate::db::{Budget, Db, Entry};
 use crate::execute::execute;
 use crate::frame::Frame;
 use crate::internal::Internal;
+use crate::migration::{self, Cursor, Import, Move};
+use crate::ring::key_position;
 use crate::status::NodeInfo;
 use crate::view::View;
 use std::cmp::Ordering;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// The most a source takes out of its data, and sends, in one batch. Small
+/// enough that the lock is held only briefly, big enough that a move doesn't
+/// take a round trip per key.
+pub const BATCH: Budget = Budget {
+    keys: 100,
+    bytes: 1 << 20,
+};
+
+/// How long to wait for a destination's reply to one `IMPORT`.
+const IMPORT_REPLY_PATIENCE: Duration = Duration::from_secs(10);
+/// How long to keep retrying a destination that can't be reached.
+const IMPORT_PATIENCE: Duration = Duration::from_secs(30);
 
 /// A handle to one node's state. Cloning it is cheap: every clone (one per
 /// connected client) points at the same state.
@@ -26,11 +46,96 @@ pub struct Node {
     /// The node's name in the ring: the `host:port` it was started with.
     id: Arc<str>,
     state: Arc<Mutex<State>>,
+    batch: Budget,
 }
 
 struct State {
     view: View,
     db: Db,
+    /// Set from `BEGIN` until the next view is installed.
+    transition: Option<Transition>,
+}
+
+/// What a node knows while the cluster moves from its view (epoch E) to
+/// `next` (epoch E+1). Its view stays E until the end, so `CLUSTER VIEW`
+/// still answers E.
+struct Transition {
+    next: View,
+
+    // As a source:
+    /// The stretches of the ring it is giving away, in ring order.
+    outgoing: Vec<Move>,
+    /// Who it gives them to. Every batch goes to each of them, even with no
+    /// keys for one, so that each knows how far this node has got.
+    destinations: Vec<String>,
+    /// `sent_below` in the design: every moving key below this has been
+    /// taken out of `db`. Moves forward in the same lock hold as the take.
+    sent_below: Cursor,
+    /// The batch taken out of `db` that not every destination has confirmed
+    /// yet. It is kept until they have, so the keys are never only "on the
+    /// wire": if sending fails, a later `MIGRATE` sends it again.
+    in_flight: Option<Arc<Batch>>,
+    /// Whether a `MIGRATE` is running now (only one may).
+    migrating: bool,
+
+    // As a destination:
+    /// `received_below[S]` in the design, for each source S that gives this
+    /// node keys: everything S sends from below this is stored here.
+    received_below: HashMap<String, Cursor>,
+}
+
+/// One batch of a source's keys: for each destination, the keys going there.
+/// After it, the source's cursor is `below`.
+struct Batch {
+    below: Cursor,
+    entries: BTreeMap<String, Vec<Entry>>,
+}
+
+impl Batch {
+    fn len(&self) -> usize {
+        self.entries.values().map(Vec::len).sum()
+    }
+}
+
+/// Why a node won't run a command on a key.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Refusal {
+    /// `-MOVED <epoch> <owner>`: the key isn't ours under our view.
+    Moved(Moved),
+    /// `-ASK <node>`: the key was ours, but has left (or is leaving) for `node`.
+    Ask(String),
+    /// `-TRYAGAIN ...`: the key is on its way to us, but hasn't arrived.
+    TryAgain,
+}
+
+impl Refusal {
+    pub fn to_frame(&self) -> Frame {
+        match self {
+            Refusal::Moved(moved) => moved.to_frame(),
+            Refusal::Ask(node) => Frame::Error(format!("ASK {node}")),
+            Refusal::TryAgain => Frame::Error("TRYAGAIN this key is still on its way here".into()),
+        }
+    }
+
+    /// Recognises a refusal. Any other reply gives `None`.
+    pub fn from_frame(frame: &Frame) -> Option<Refusal> {
+        if let Some(moved) = Moved::from_frame(frame) {
+            return Some(Refusal::Moved(moved));
+        }
+        let Frame::Error(message) = frame else {
+            return None;
+        };
+        if let Some(node) = message.strip_prefix("ASK ")
+            && !node.is_empty()
+            && !node.contains(' ')
+        {
+            return Some(Refusal::Ask(node.to_string()));
+        }
+        if message == "TRYAGAIN" || message.starts_with("TRYAGAIN ") {
+            return Some(Refusal::TryAgain);
+        }
+        None
+    }
 }
 
 /// A node's answer to a command for a key it doesn't own:
@@ -68,16 +173,115 @@ impl Moved {
     }
 }
 
+impl State {
+    /// Why node `me` won't serve `key` right now, or `None` if it will.
+    /// This is the table "Who serves a key" in `docs/migration.md`.
+    fn refusal(&self, me: &str, key: &[u8]) -> Option<Refusal> {
+        let position = key_position(key);
+        let old = self.view.ring.owner_at(position);
+        let moved = || {
+            Refusal::Moved(Moved {
+                epoch: self.view.epoch,
+                owner: old.map(str::to_string),
+            })
+        };
+        let Some(transition) = &self.transition else {
+            return (old != Some(me)).then(moved);
+        };
+
+        match (old, transition.next.ring.owner_at(position)) {
+            // Not moving: as before.
+            (Some(old), Some(new)) if old == me && new == me => None,
+            // Moving away from us: ours until our cursor passes it.
+            (Some(old), Some(new)) if old == me => transition
+                .sent_below
+                .has_passed(position)
+                .then(|| Refusal::Ask(new.to_string())),
+            // Moving to us: ours once everything below it has arrived.
+            (Some(old), Some(new)) if new == me => {
+                let arrived = transition
+                    .received_below
+                    .get(old)
+                    .is_some_and(|received| received.has_passed(position));
+                (!arrived).then_some(Refusal::TryAgain)
+            }
+            // Someone else's, before and after.
+            _ => Some(moved()),
+        }
+    }
+
+    /// Takes the next batch of moving keys out of the data, and moves the
+    /// cursor past them, in this one lock hold. From now on these keys are
+    /// refused with `ASK` (step 4.1 of add-node in the design).
+    fn take_batch(&mut self, budget: Budget) -> Batch {
+        let State { db, transition, .. } = self;
+        let transition = transition
+            .as_mut()
+            .expect("only called during a transition");
+        let mut budget = budget;
+        let mut entries: BTreeMap<String, Vec<Entry>> = transition
+            .destinations
+            .iter()
+            .map(|destination| (destination.clone(), Vec::new()))
+            .collect();
+
+        let mut below = Cursor::End;
+        if let Cursor::Below(cursor) = transition.sent_below {
+            for stretch in transition.outgoing.iter().filter(|m| m.last >= cursor) {
+                let first = stretch.first.max(cursor);
+                let (taken, stopped_before) = db.take(first, stretch.last, &mut budget);
+                entries
+                    .get_mut(&stretch.to)
+                    .expect("every destination has a list")
+                    .extend(taken);
+                if let Some(position) = stopped_before {
+                    below = Cursor::Below(position);
+                    break;
+                }
+            }
+        }
+        transition.sent_below = below;
+        Batch { below, entries }
+    }
+}
+
+impl Transition {
+    /// What this node still has to do before it can install `next`, if anything.
+    fn unfinished(&self) -> Option<String> {
+        if !self.outgoing.is_empty() && (self.sent_below != Cursor::End || self.in_flight.is_some())
+        {
+            return Some("it is still sending keys".into());
+        }
+        let waiting: BTreeSet<&str> = self
+            .received_below
+            .iter()
+            .filter(|(_, received)| **received != Cursor::End)
+            .map(|(source, _)| source.as_str())
+            .collect();
+        if !waiting.is_empty() {
+            return Some(format!("it is still receiving keys from {waiting:?}"));
+        }
+        None
+    }
+}
+
 impl Node {
     /// A node with no data and no view (epoch 0), so it owns nothing until
     /// the coordinator tells it otherwise.
     pub fn new(id: impl Into<String>) -> Node {
+        Node::with_batch(id, BATCH)
+    }
+
+    /// Like `new`, but sends keys in batches of at most `batch`.
+    pub fn with_batch(id: impl Into<String>, batch: Budget) -> Node {
         Node {
             id: id.into().into(),
             state: Arc::new(Mutex::new(State {
                 view: View::empty(),
                 db: Db::default(),
+                transition: None,
             })),
+            batch,
         }
     }
 
@@ -85,60 +289,63 @@ impl Node {
         &self.id
     }
 
-    pub fn view(&self) -> View {
-        self.state.lock().unwrap().view.clone()
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
     }
 
-    /// Runs a client command, unless one of its keys isn't ours.
+    pub fn view(&self) -> View {
+        self.lock().view.clone()
+    }
+
+    /// Runs a client command, unless we shouldn't serve one of its keys.
     pub fn run(&self, command: Command) -> Frame {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
 
         let keys: Vec<&[u8]> = match &command {
-            // We refuse the whole EXISTS if any key isn't ours, so that its
-            // count is from one instant on one node. (The router splits EXISTS
-            // by owner, so this only happens when the router is behind.)
+            // We refuse the whole EXISTS if any key would be refused, so that
+            // its count is from one instant on one node. (The router splits
+            // EXISTS by owner, so this only happens when the router is behind
+            // or a key is moving.)
             Command::Exists { keys } => keys.iter().map(Vec::as_slice).collect(),
             // PING and SELECT have no key, so they're never refused.
             other => other.key().into_iter().collect(),
         };
         for key in keys {
-            if let Some(moved) = self.refusal(&state.view, key) {
-                return moved.to_frame();
+            if let Some(refusal) = state.refusal(&self.id, key) {
+                return refusal.to_frame();
             }
         }
 
         execute(command, &mut state.db)
     }
 
-    /// Why we won't serve `key` under `view`, or `None` if we own it.
-    fn refusal(&self, view: &View, key: &[u8]) -> Option<Moved> {
-        match view.ring.owner(key) {
-            Some(owner) if owner == &*self.id => None,
-            owner => Some(Moved {
-                epoch: view.epoch,
-                owner: owner.map(str::to_string),
-            }),
-        }
-    }
-
     /// Runs one of the commands our own processes send (see `internal.rs`).
-    pub fn run_internal(&self, command: Internal) -> Frame {
-        match command {
-            Internal::MyId => Frame::Bulk(self.id.as_bytes().to_vec()),
-            Internal::View => self.view().to_frame(),
-            Internal::SetView(view) => match self.set_view(view) {
-                Ok(()) => Frame::Simple("OK".into()),
-                Err(message) => Frame::Error(message),
-            },
-            Internal::Info => self.info().to_frame(),
-            Internal::Status => {
-                Frame::Error("ERR this is a storage node: ask the coordinator for STATUS".into())
+    pub async fn run_internal(&self, command: Internal) -> Frame {
+        let result = match command {
+            Internal::MyId => return Frame::Bulk(self.id.as_bytes().to_vec()),
+            Internal::View => return self.view().to_frame(),
+            Internal::Info => return self.info().to_frame(),
+            Internal::SetView(view) => self.set_view(view),
+            Internal::Begin(next) => self.begin(next),
+            Internal::Import(import) => self.import(import),
+            Internal::Migrate(epoch) => {
+                return match self.migrate(epoch).await {
+                    Ok(sent) => Frame::Integer(sent as i64),
+                    Err(message) => Frame::Error(message),
+                };
             }
+            Internal::Status | Internal::AddNode(_) => Err(
+                "ERR this is a storage node: send membership commands to the coordinator".into(),
+            ),
+        };
+        match result {
+            Ok(()) => Frame::Simple("OK".into()),
+            Err(message) => Frame::Error(message),
         }
     }
 
     pub fn info(&self) -> NodeInfo {
-        let state = self.state.lock().unwrap();
+        let state = self.lock();
         NodeInfo {
             keys: state.db.key_count() as u64,
         }
@@ -146,8 +353,34 @@ impl Node {
 
     /// Installs a newer view. Views only ever move forward: an older one is
     /// refused, and the same one again is accepted (so a retry is harmless).
+    ///
+    /// During a transition, the only view it takes is the one it is moving
+    /// to, and only once its own part is done: so a mistake elsewhere can't
+    /// make it give up keys it hasn't handed over, or serve keys it hasn't
+    /// received.
     pub fn set_view(&self, view: View) -> Result<(), String> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
+        if let Some(transition) = &state.transition {
+            if view == state.view {
+                return Ok(()); // a retry of the view we already have
+            }
+            if view != transition.next {
+                return Err(format!(
+                    "ERR this node is moving to a different view for epoch {}",
+                    transition.next.epoch
+                ));
+            }
+            if let Some(unfinished) = transition.unfinished() {
+                return Err(format!(
+                    "ERR this node can't switch to epoch {} yet: {unfinished}",
+                    view.epoch
+                ));
+            }
+            state.view = view;
+            state.transition = None;
+            return Ok(());
+        }
+
         match view.epoch.cmp(&state.view.epoch) {
             Ordering::Less => Err(format!(
                 "ERR stale view: epoch {} is older than this node's epoch {}",
@@ -164,12 +397,221 @@ impl Node {
             }
         }
     }
+
+    /// `CLUSTER BEGIN`: starts the transition to `next`. Nothing changes
+    /// hands yet: with every cursor at the start, the node serves exactly
+    /// what it served before. A retry is harmless.
+    pub fn begin(&self, next: View) -> Result<(), String> {
+        let mut state = self.lock();
+        if state.view == next {
+            return Ok(()); // this transition has already finished here
+        }
+        if let Some(transition) = &state.transition {
+            return if transition.next == next {
+                Ok(())
+            } else {
+                Err(format!(
+                    "ERR this node is already moving to a different view for epoch {}",
+                    transition.next.epoch
+                ))
+            };
+        }
+        if next.epoch != state.view.epoch + 1 {
+            return Err(format!(
+                "ERR this node is at epoch {}, so it can't move to epoch {}",
+                state.view.epoch, next.epoch
+            ));
+        }
+
+        let moves = migration::moves(&state.view.ring, &next.ring);
+        let outgoing: Vec<Move> = moves
+            .iter()
+            .filter(|stretch| stretch.from == *self.id)
+            .cloned()
+            .collect();
+        let destinations: BTreeSet<String> = outgoing.iter().map(|m| m.to.clone()).collect();
+        let received_below = moves
+            .iter()
+            .filter(|stretch| stretch.to == *self.id)
+            .map(|stretch| (stretch.from.clone(), Cursor::START))
+            .collect();
+        state.transition = Some(Transition {
+            next,
+            outgoing,
+            destinations: destinations.into_iter().collect(),
+            sent_below: Cursor::START,
+            in_flight: None,
+            migrating: false,
+            received_below,
+        });
+        Ok(())
+    }
+
+    /// `CLUSTER IMPORT`, on a destination: stores the keys and moves the
+    /// source's `received_below` forward, in one lock hold. From then on we
+    /// serve those keys (step 4.2 of add-node in the design).
+    ///
+    /// A key we have already received (below the old `received_below`) is
+    /// skipped, not stored again: it may have been written since it arrived.
+    /// That makes sending the same `IMPORT` twice harmless, so a source can
+    /// safely resend one whose reply it never got.
+    pub fn import(&self, import: Import) -> Result<(), String> {
+        let mut state = self.lock();
+        let State {
+            view,
+            db,
+            transition,
+        } = &mut *state;
+        let Some(transition) = transition else {
+            return Err("ERR this node isn't in a membership change".into());
+        };
+        let Some(received) = transition.received_below.get_mut(&import.source) else {
+            return Err(format!(
+                "ERR {} has no keys to give this node",
+                import.source
+            ));
+        };
+        if import.below < *received {
+            return Err(format!(
+                "ERR {} went backwards: it already sent keys below {:?}",
+                import.source, received
+            ));
+        }
+        // Check every key before storing any, so a bad IMPORT changes nothing.
+        for (key, _) in &import.entries {
+            let position = key_position(key);
+            let ours = view.ring.owner_at(position) == Some(import.source.as_str())
+                && transition.next.ring.owner_at(position) == Some(&*self.id)
+                && import.below.has_passed(position);
+            if !ours {
+                return Err(format!(
+                    "ERR {} sent a key that doesn't move from it to this node",
+                    import.source
+                ));
+            }
+        }
+
+        for (key, value) in import.entries {
+            if !received.has_passed(key_position(&key)) {
+                db.insert(key, value);
+            }
+        }
+        *received = import.below;
+        Ok(())
+    }
+
+    /// `CLUSTER MIGRATE <epoch>`, on a source: hands every key it is losing
+    /// in the change to `epoch` to its new owner, a batch at a time, and
+    /// returns how many keys it sent. Only one runs at a time.
+    ///
+    /// If it fails part way, nothing is lost: the batch being sent stays in
+    /// `in_flight`, and running `MIGRATE` again carries on from there. If
+    /// the node has already installed `epoch`, there is nothing left to do.
+    pub async fn migrate(&self, epoch: u64) -> Result<u64, String> {
+        {
+            let mut state = self.lock();
+            if state.view.epoch == epoch && state.transition.is_none() {
+                return Ok(0); // finished earlier
+            }
+            match &mut state.transition {
+                Some(transition) if transition.next.epoch == epoch => {
+                    if transition.migrating {
+                        return Err("ERR this node is already sending its keys".into());
+                    }
+                    transition.migrating = true;
+                }
+                _ => {
+                    return Err(format!(
+                        "ERR this node isn't moving to epoch {epoch} (did BEGIN reach it?)"
+                    ));
+                }
+            }
+        }
+
+        let result = self.send_moving_keys().await;
+        if let Some(transition) = &mut self.lock().transition {
+            transition.migrating = false;
+        }
+        result
+    }
+
+    async fn send_moving_keys(&self) -> Result<u64, String> {
+        let mut links: HashMap<String, Client> = HashMap::new();
+        let mut sent = 0;
+        loop {
+            let batch = {
+                let mut state = self.lock();
+                let transition = state.transition.as_mut().expect("migrating");
+                match &transition.in_flight {
+                    Some(batch) => batch.clone(),
+                    None if transition.sent_below == Cursor::End => return Ok(sent),
+                    None => {
+                        let batch = Arc::new(state.take_batch(self.batch));
+                        let transition = state.transition.as_mut().expect("migrating");
+                        transition.in_flight = Some(batch.clone());
+                        batch
+                    }
+                }
+            };
+
+            // Without the lock: hand the batch to each destination, one at a
+            // time over one connection each, waiting for each OK.
+            for (destination, entries) in &batch.entries {
+                let mut words = vec![b"CLUSTER".to_vec(), b"IMPORT".to_vec()];
+                words.extend(migration::import_words(&self.id, batch.below, entries));
+                send_import(&mut links, destination, &words).await?;
+            }
+
+            sent += batch.len() as u64;
+            let mut state = self.lock();
+            let transition = state.transition.as_mut().expect("migrating");
+            transition.in_flight = None;
+        }
+    }
+}
+
+/// Sends one `IMPORT` to `destination` until it is confirmed, reconnecting
+/// if the connection fails. Sending it twice is harmless (see `Node::import`).
+async fn send_import(
+    links: &mut HashMap<String, Client>,
+    destination: &str,
+    words: &[Vec<u8>],
+) -> Result<(), String> {
+    let deadline = Instant::now() + IMPORT_PATIENCE;
+    let mut pause = Duration::from_millis(10);
+    loop {
+        let reply = match links.get_mut(destination) {
+            Some(client) => client.call_within(IMPORT_REPLY_PATIENCE, words).await,
+            None => match Client::connect(destination).await {
+                Ok(client) => {
+                    let client = links.entry(destination.to_string()).or_insert(client);
+                    client.call_within(IMPORT_REPLY_PATIENCE, words).await
+                }
+                Err(e) => Err(e),
+            },
+        };
+        match reply {
+            Ok(Frame::Simple(ok)) if ok == "OK" => return Ok(()),
+            Ok(other) => {
+                return Err(format!("ERR {destination} refused the keys: {other:?}"));
+            }
+            Err(e) => {
+                links.remove(destination);
+                if Instant::now() >= deadline {
+                    return Err(format!("ERR cannot hand keys to {destination}: {e}"));
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_secs(1));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ring::Ring;
+    use crate::ring::key_position;
 
     const ME: &str = "127.0.0.1:7001";
     const OTHER: &str = "127.0.0.1:7002";
@@ -290,25 +732,24 @@ mod tests {
         assert_eq!(node.view(), view(3, &[ME, OTHER]));
     }
 
-    #[test]
-    fn answers_internal_commands() {
+    #[tokio::test]
+    async fn answers_internal_commands() {
         let node = Node::new(ME);
-        assert_eq!(node.run_internal(Internal::MyId), Frame::Bulk(bytes(ME)));
-        assert_eq!(node.run_internal(Internal::SetView(view(1, &[ME]))), ok());
-        assert_eq!(node.run_internal(Internal::View), view(1, &[ME]).to_frame());
+        let run = |command| node.run_internal(command);
+        assert_eq!(run(Internal::MyId).await, Frame::Bulk(bytes(ME)));
+        assert_eq!(run(Internal::SetView(view(1, &[ME]))).await, ok());
+        assert_eq!(run(Internal::View).await, view(1, &[ME]).to_frame());
         node.run(set("k", "v"));
-        assert_eq!(
-            node.run_internal(Internal::Info),
-            NodeInfo { keys: 1 }.to_frame()
-        );
-        assert!(matches!(
-            node.run_internal(Internal::Status),
-            Frame::Error(_)
-        ));
-        assert!(matches!(
-            node.run_internal(Internal::SetView(view(0, &[]))),
-            Frame::Error(_)
-        ));
+        assert_eq!(run(Internal::Info).await, NodeInfo { keys: 1 }.to_frame());
+        for wrong in [
+            Internal::Status,
+            Internal::AddNode(OTHER.into()),
+            Internal::SetView(view(0, &[])),
+            Internal::Migrate(5),
+        ] {
+            assert!(matches!(run(wrong).await, Frame::Error(_)));
+        }
+        assert_eq!(run(Internal::Begin(view(2, &[ME, OTHER]))).await, ok());
     }
 
     #[test]
@@ -319,6 +760,262 @@ mod tests {
         let other_client = node.clone();
         other_client.run(set("name", "Ada"));
         assert_eq!(node.run(get("name")), Frame::Bulk(bytes("Ada")));
+    }
+
+    #[test]
+    fn refusals_can_be_read_back() {
+        for refusal in [
+            Refusal::Moved(Moved {
+                epoch: 3,
+                owner: Some(OTHER.into()),
+            }),
+            Refusal::Ask(OTHER.into()),
+            Refusal::TryAgain,
+        ] {
+            assert_eq!(Refusal::from_frame(&refusal.to_frame()), Some(refusal));
+        }
+        for other in ["ERR nope", "ASK", "ASK a b", "TRYAGAINX"] {
+            assert_eq!(Refusal::from_frame(&Frame::Error(other.into())), None);
+        }
+        assert_eq!(Refusal::from_frame(&Frame::Simple("ASK a".into())), None);
+    }
+
+    // ---- Moving keys (docs/migration.md) ----
+
+    const NEW: &str = "127.0.0.1:7003";
+
+    fn tryagain() -> Frame {
+        Refusal::TryAgain.to_frame()
+    }
+
+    fn ask(node: &str) -> Frame {
+        Refusal::Ask(node.into()).to_frame()
+    }
+
+    /// ME and OTHER at epoch 1, both starting the move to epoch 2 with NEW
+    /// added, and NEW, fresh, given epoch 1 first (as the coordinator does).
+    /// ME holds `count` keys, of which some move to NEW.
+    fn adding_new(count: usize) -> (Node, Node, Vec<String>) {
+        let old = view(1, &[ME, OTHER]);
+        let next = view(2, &[ME, OTHER, NEW]);
+        let (me, new) = (Node::new(ME), Node::new(NEW));
+        me.set_view(old.clone()).unwrap();
+        new.set_view(old.clone()).unwrap();
+        let keys: Vec<String> = (0..)
+            .map(|i| format!("key:{i}"))
+            .filter(|key| old.ring.owner(key.as_bytes()) == Some(ME))
+            .take(count)
+            .collect();
+        for key in &keys {
+            assert_eq!(me.run(set(key, "v1")), ok());
+        }
+        me.begin(next.clone()).unwrap();
+        new.begin(next).unwrap();
+        (me, new, keys)
+    }
+
+    fn moves_to_new(key: &str) -> bool {
+        view(2, &[ME, OTHER, NEW]).ring.owner(key.as_bytes()) == Some(NEW)
+    }
+
+    /// Takes ME's next batch and hands it to NEW, as `MIGRATE` would.
+    fn hand_over_one_batch(me: &Node, new: &Node, keys: usize) -> Cursor {
+        let budget = Budget {
+            keys,
+            bytes: usize::MAX,
+        };
+        let batch = me.lock().take_batch(budget);
+        let entries = batch.entries.get(NEW).cloned().unwrap_or_default();
+        new.import(Import {
+            source: ME.into(),
+            below: batch.below,
+            entries,
+        })
+        .unwrap();
+        batch.below
+    }
+
+    #[test]
+    fn begin_changes_nothing_by_itself() {
+        let (me, new, keys) = adding_new(200);
+        for key in &keys {
+            assert_eq!(me.run(get(key)), Frame::Bulk(bytes("v1")));
+            let at_new = if moves_to_new(key) {
+                tryagain()
+            } else {
+                moved(1, Some(ME))
+            };
+            assert_eq!(new.run(get(key)), at_new);
+        }
+        // Keys that are OTHER's stay OTHER's on both.
+        let theirs = key_owned_by(&view(2, &[ME, OTHER, NEW]), OTHER);
+        assert_eq!(me.run(get(&theirs)), moved(1, Some(OTHER)));
+        // Views still say epoch 1.
+        assert_eq!(me.view().epoch, 1);
+        assert_eq!(new.view().epoch, 1);
+    }
+
+    /// The table in the design, checked after every batch: exactly one of
+    /// ME and NEW serves each moving key, and it has every write.
+    #[test]
+    fn each_moving_key_is_served_by_exactly_one_node_at_every_step() {
+        let (me, new, keys) = adding_new(300);
+        let moving: Vec<&String> = keys.iter().filter(|key| moves_to_new(key)).collect();
+        assert!(moving.len() > 20, "only {} keys move", moving.len());
+
+        let mut round = 0;
+        loop {
+            let below = hand_over_one_batch(&me, &new, 7);
+            round += 1;
+            for key in &moving {
+                let (at_me, at_new) = (me.run(get(key)), new.run(get(key)));
+                let served = [&at_me, &at_new]
+                    .iter()
+                    .filter(|reply| Refusal::from_frame(reply).is_none())
+                    .count();
+                assert_eq!(
+                    served, 1,
+                    "{key} after round {round}: {at_me:?} / {at_new:?}"
+                );
+                if below.has_passed(key_position(key.as_bytes())) {
+                    assert_eq!(at_me, ask(NEW));
+                    // A write at the new owner lands on top of the old value.
+                    assert_eq!(new.run(set(key, &format!("v{round}"))), ok());
+                } else {
+                    assert_eq!(at_new, tryagain());
+                    assert_eq!(me.run(set(key, &format!("v{round}"))), ok());
+                }
+            }
+            if below == Cursor::End {
+                break;
+            }
+        }
+        assert!(round > 3, "expected several batches, got {round}");
+        // Every key ended up at the right place with its last write.
+        for key in &keys {
+            let (holder, other) = if moves_to_new(key) {
+                (&new, &me)
+            } else {
+                (&me, &new)
+            };
+            let reply = holder.run(get(key));
+            assert!(matches!(reply, Frame::Bulk(_)), "{key}: {reply:?}");
+            assert!(Refusal::from_frame(&other.run(get(key))).is_some());
+        }
+        assert_eq!(
+            me.info().keys + new.info().keys,
+            keys.len() as u64,
+            "no key is held twice or lost"
+        );
+    }
+
+    #[test]
+    fn a_repeated_import_does_not_undo_newer_writes() {
+        let (me, new, keys) = adding_new(100);
+        let batch = me.lock().take_batch(BATCH);
+        assert_eq!(batch.below, Cursor::End);
+        let import = Import {
+            source: ME.into(),
+            below: batch.below,
+            entries: batch.entries[NEW].clone(),
+        };
+        new.import(import.clone()).unwrap();
+        let key = keys.iter().find(|key| moves_to_new(key)).unwrap();
+        assert_eq!(new.run(set(key, "newer")), ok());
+        // The same IMPORT again (say its first reply was lost) changes nothing.
+        new.import(import).unwrap();
+        assert_eq!(new.run(get(key)), Frame::Bulk(bytes("newer")));
+    }
+
+    #[test]
+    fn a_bad_import_is_refused_and_changes_nothing() {
+        let (me, new, keys) = adding_new(100);
+        let staying = keys.iter().find(|key| !moves_to_new(key)).unwrap();
+        let moving = keys.iter().find(|key| moves_to_new(key)).unwrap();
+        let entry = |key: &str| (bytes(key), crate::db::Value::String(bytes("x")));
+        let bad = [
+            // A key that isn't moving to NEW.
+            Import {
+                source: ME.into(),
+                below: Cursor::End,
+                entries: vec![entry(moving), entry(staying)],
+            },
+            // From a node that isn't in the ring at all.
+            Import {
+                source: "127.0.0.1:9999".into(),
+                below: Cursor::End,
+                entries: vec![],
+            },
+            // A key beyond the cursor it claims.
+            Import {
+                source: ME.into(),
+                below: Cursor::START,
+                entries: vec![entry(moving)],
+            },
+        ];
+        for import in bad {
+            assert!(new.import(import).is_err());
+        }
+        assert_eq!(new.info().keys, 0);
+        assert_eq!(new.run(get(moving)), tryagain());
+
+        // Going backwards is refused too.
+        hand_over_one_batch(&me, &new, usize::MAX);
+        let backwards = Import {
+            source: ME.into(),
+            below: Cursor::START,
+            entries: vec![],
+        };
+        assert!(new.import(backwards).is_err());
+    }
+
+    #[test]
+    fn the_next_view_is_refused_until_the_node_has_done_its_part() {
+        let (me, new, _) = adding_new(100);
+        let next = view(2, &[ME, OTHER, NEW]);
+        assert!(
+            me.set_view(next.clone()).is_err(),
+            "it hasn't sent anything"
+        );
+        assert!(
+            new.set_view(next.clone()).is_err(),
+            "it hasn't received anything"
+        );
+        assert!(
+            me.set_view(view(3, &[ME])).is_err(),
+            "not the view it is moving to"
+        );
+
+        hand_over_one_batch(&me, &new, usize::MAX);
+        // OTHER gives NEW keys too, and hasn't finished.
+        assert!(
+            new.set_view(next.clone()).is_err(),
+            "OTHER hasn't sent anything"
+        );
+        assert_eq!(me.set_view(next.clone()), Ok(()));
+        assert_eq!(me.view(), next);
+
+        // OTHER holds no keys here, so its whole part is one empty IMPORT.
+        new.import(Import {
+            source: OTHER.into(),
+            below: Cursor::End,
+            entries: vec![],
+        })
+        .unwrap();
+        assert_eq!(new.set_view(next.clone()), Ok(()));
+        // And a retry of SETVIEW or BEGIN afterwards is harmless.
+        assert_eq!(new.set_view(next.clone()), Ok(()));
+        assert_eq!(new.begin(next), Ok(()));
+    }
+
+    #[test]
+    fn begin_is_harmless_to_repeat_but_checks_the_epoch() {
+        let (me, _, _) = adding_new(10);
+        assert_eq!(me.begin(view(2, &[ME, OTHER, NEW])), Ok(()));
+        assert!(me.begin(view(2, &[ME, NEW])).is_err());
+        let fresh = Node::new(ME);
+        fresh.set_view(view(1, &[ME])).unwrap();
+        assert!(fresh.begin(view(3, &[ME, NEW])).is_err());
     }
 
     #[test]

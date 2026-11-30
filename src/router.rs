@@ -14,8 +14,14 @@
 //! first version opened a new connection to the coordinator on every refusal,
 //! and under load that used up every free local port.
 //!
-//! Retrying after `MOVED` is always safe, because a node refuses *before* it
-//! runs anything (see `node.rs`): a refused command has had no effect.
+//! While keys move between nodes (see `docs/migration.md`), a node may also
+//! answer `ASK <node>` ("this key has left me for that node": we send the
+//! command there, once) or `TRYAGAIN` ("this key hasn't arrived yet": we
+//! pause and start again).
+//!
+//! Retrying after any of these refusals is always safe, because a node
+//! refuses *before* it runs anything (see `node.rs`): a refused command has
+//! had no effect.
 
 use crate::client::Client;
 use crate::command::Command;
@@ -24,7 +30,7 @@ use crate::execute;
 use crate::frame::Frame;
 use crate::internal::Internal;
 use crate::net;
-use crate::node::Moved;
+use crate::node::Refusal;
 use crate::server::read_command;
 use crate::view::View;
 use std::collections::{BTreeMap, HashMap};
@@ -199,15 +205,15 @@ impl Session {
                 return Frame::Error("ERR the cluster has no storage nodes".into());
             };
 
-            let refusal = match self.forward(&node, request).await {
-                Ok(reply) => match Moved::from_frame(&reply) {
+            let refused = match self.forward(&node, request).await {
+                Ok(reply) => match Refusal::from_frame(&reply) {
                     None => return reply,
-                    Some(moved) => {
-                        if moved.epoch > self.routes.current().epoch {
-                            self.catch_up_from(&node).await;
-                        }
-                        // (If the node is *behind* us, it will catch up soon;
-                        // we just wait a little and try it again.)
+                    Some(Refusal::Ask(target)) => match self.ask(&target, request).await {
+                        Ok(answer) => return answer,
+                        Err(refused) => refused,
+                    },
+                    Some(refusal) => {
+                        self.learn_from(&node, &refusal).await;
                         reply
                     }
                 },
@@ -236,7 +242,7 @@ impl Session {
             };
 
             if Instant::now() >= deadline {
-                let Frame::Error(last) = refusal else {
+                let Frame::Error(last) = refused else {
                     unreachable!("we only retry after an error")
                 };
                 return Frame::Error(format!(
@@ -245,14 +251,46 @@ impl Session {
                 ));
             }
             // Retry at once if we just learned a newer view; otherwise pause,
-            // so a node that is behind, or two nodes that disagree for a
-            // moment, aren't hammered.
+            // so a node that is behind, a key that is still on its way, or two
+            // nodes that disagree for a moment, aren't hammered.
             let learned = self.routes.current().epoch > view.epoch;
             if !(learned || first_retry) {
                 tokio::time::sleep(pause).await;
                 pause = (pause * 2).min(LONGEST_PAUSE);
             }
             first_retry = false;
+        }
+    }
+
+    /// After `ASK target`: sends `request` to `target` once, without changing
+    /// our view. Gives `Ok` with the answer to pass to the client, or `Err`
+    /// with the refusal if we should pause and start again.
+    async fn ask(&mut self, target: &str, request: &Frame) -> Result<Frame, Frame> {
+        match self.forward(target, request).await {
+            Ok(reply) => match Refusal::from_frame(&reply) {
+                None => Ok(reply),
+                Some(refusal) => {
+                    self.learn_from(target, &refusal).await;
+                    Err(reply)
+                }
+            },
+            // Nothing was sent, so starting again is safe.
+            Err(Failure::Unreachable(message)) => Err(Frame::Error(message)),
+            // The command may have run. Unlike above, "has the node left the
+            // ring?" doesn't tell us anything here: a node being added isn't
+            // in the ring until the end. So we never resend.
+            Err(lost @ Failure::Lost(_)) => Ok(lost.into_frame()),
+        }
+    }
+
+    /// Catches up if `node`'s refusal shows it has a newer view than ours.
+    /// (If the node is *behind* us, it will catch up soon; we just wait a
+    /// little and try again.)
+    async fn learn_from(&mut self, node: &str, refusal: &Refusal) {
+        if let Refusal::Moved(moved) = refusal
+            && moved.epoch > self.routes.current().epoch
+        {
+            self.catch_up_from(node).await;
         }
     }
 
@@ -274,10 +312,10 @@ impl Session {
             let reply = self.forward(&node, &exists_request(&keys)).await;
             match reply {
                 Ok(Frame::Integer(count)) => total += count,
-                // Our view was behind (or the node went away). The keys may
-                // now be spread differently, so ask about each one on its own,
-                // with the usual catching up and retrying.
-                Ok(ref refused) if Moved::from_frame(refused).is_some() => {
+                // Our view was behind, or some of the keys are moving. They
+                // may now be spread differently, so ask about each one on its
+                // own, with the usual catching up and retrying.
+                Ok(ref refused) if Refusal::from_frame(refused).is_some() => {
                     for key in keys {
                         match self.route(key, &exists_request(&[key])).await {
                             Frame::Integer(count) => total += count,
@@ -918,5 +956,131 @@ mod tests {
             call(&mut client, &["RPUSH", &key, "x"]).await,
             Frame::Integer(1)
         );
+    }
+
+    // ---- While keys move (docs/migration.md) ----
+
+    /// Node S at epoch 1 (alone in the ring, holding `count` keys that move
+    /// to D), and D, fresh, both started on the move to epoch 2 = {S, D}.
+    async fn moving_to_a_new_node(count: usize) -> (Node, Node, View, Vec<String>) {
+        let (addresses, nodes) = start_nodes(1).await;
+        let source = nodes[0].clone();
+        let (listener, d) = free_listener().await;
+        let destination = Node::new(&d);
+        tokio::spawn(server::run(listener, destination.clone()));
+        let old = view_of(1, &addresses);
+        let next = view_of(2, &[addresses[0].clone(), d.clone()]);
+        destination.set_view(old).unwrap();
+        let moving: Vec<String> = (0..)
+            .map(|i| format!("key:{i}"))
+            .filter(|key| next.ring.owner(key.as_bytes()) == Some(d.as_str()))
+            .take(count)
+            .collect();
+        for key in &moving {
+            source.run(Command::Set {
+                key: key.clone().into_bytes(),
+                value: b"before".to_vec(),
+            });
+        }
+        source.begin(next.clone()).unwrap();
+        destination.begin(next.clone()).unwrap();
+        (source, destination, next, moving)
+    }
+
+    /// The source has handed its keys over but nobody has told the router
+    /// (still at epoch 1): it follows the source's ASK to the new owner.
+    #[tokio::test]
+    async fn follows_ask_to_the_key_that_has_left() {
+        let (source, destination, _, moving) = moving_to_a_new_node(20).await;
+        assert_eq!(source.migrate(2).await, Ok(20));
+        let coordinator = FakeCoordinator::start(view_of(1, &[source.id().into()])).await;
+        let routes = Routes::new(view_of(1, &[source.id().into()]), &coordinator.address);
+        let mut client = connect(&start_router(routes.clone()).await).await;
+
+        for key in &moving {
+            assert_eq!(call(&mut client, &["GET", key]).await, bulk("before"));
+            assert_eq!(call(&mut client, &["SET", key, "after"]).await, ok());
+        }
+        // The writes landed on the new owner, and the router's view hasn't
+        // changed: ASK is a one-off, not a new ring.
+        for key in &moving {
+            let get = Command::Get {
+                key: key.clone().into_bytes(),
+            };
+            assert_eq!(destination.run(get), bulk("after"));
+        }
+        assert_eq!(routes.current().epoch, 1);
+        let mut words = vec!["EXISTS"];
+        words.extend(moving.iter().map(String::as_str));
+        assert_eq!(call(&mut client, &words).await, Frame::Integer(20));
+    }
+
+    /// The new owner says TRYAGAIN until the key arrives; the router waits
+    /// rather than failing. (Here the router already has epoch 2, which a
+    /// real router can't have this early, so that it goes straight to the
+    /// new owner before the keys are there.)
+    #[tokio::test]
+    async fn waits_for_a_key_that_is_on_its_way() {
+        let (source, _, next, moving) = moving_to_a_new_node(5).await;
+        let coordinator = FakeCoordinator::start(next.clone()).await;
+        let router = start_router(Routes::new(next, &coordinator.address)).await;
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            source.migrate(2).await
+        });
+
+        let mut client = connect(&router).await;
+        let started = Instant::now();
+        assert_eq!(
+            call(&mut client, &["GET", &moving[0]]).await,
+            bulk("before")
+        );
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert_eq!(late.await.unwrap(), Ok(5));
+    }
+
+    /// If the connection breaks after following an ASK, the command may have
+    /// run, so it must not be sent again: the client gets an error.
+    #[tokio::test]
+    async fn a_command_sent_after_ask_is_never_resent() {
+        // A "node" that counts the commands it reads and hangs up after each.
+        let (listener, flaky) = free_listener().await;
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut connection = Connection::new(socket);
+                if let Ok(Some(_)) = connection.read_frame().await {
+                    counter.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+            }
+        });
+        // A "node" that sends everything to the flaky one with ASK.
+        let (listener, asker) = free_listener().await;
+        let redirect = flaky.clone();
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let redirect = redirect.clone();
+                tokio::spawn(async move {
+                    let mut connection = Connection::new(socket);
+                    while let Ok(Some(_)) = connection.read_frame().await {
+                        let ask = Refusal::Ask(redirect.clone()).to_frame();
+                        connection.write_frame(&ask).await.unwrap();
+                    }
+                });
+            }
+        });
+
+        let only = view_of(1, &[asker]);
+        let coordinator = FakeCoordinator::start(only.clone()).await;
+        let router = start_router(Routes::new(only, &coordinator.address)).await;
+        let mut client = connect(&router).await;
+        let Frame::Error(message) = call(&mut client, &["RPUSH", "q", "x"]).await else {
+            panic!("expected an error");
+        };
+        assert!(message.starts_with("ERR lost connection"), "{message}");
+        assert_eq!(received.load(AtomicOrdering::SeqCst), 1);
     }
 }
