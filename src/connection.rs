@@ -48,6 +48,19 @@ impl Connection {
     /// (A server answers that with an error reply first; see `server.rs`.)
     pub async fn read_frame(&mut self) -> io::Result<Option<Frame>> {
         loop {
+            // An empty line between commands is skipped, as real Redis does.
+            // (`redis-cli --pipe` sends one after its data.) An empty line
+            // *inside* a frame is still an error.
+            let blank = self
+                .buffer
+                .chunks(2)
+                .take_while(|pair| *pair == b"\r\n")
+                .count();
+            if blank > 0 {
+                self.buffer.drain(..blank * 2);
+                self.scanner = Scanner::default();
+            }
+
             // Only parse once the scanner says the whole frame is here
             // (see `Scanner` for why).
             if self.scanner.ready(&self.buffer) {
@@ -126,6 +139,33 @@ mod tests {
             assert_eq!(connection.read_frame().await.unwrap(), Some(frame));
         }
         assert_eq!(connection.read_frame().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn empty_lines_between_frames_are_skipped() {
+        // What `redis-cli --pipe` sends: its data, an empty line, then ECHO.
+        let mut bytes = b"\r\n".to_vec();
+        bytes.extend(Frame::Integer(1).encode());
+        bytes.extend(b"\r\n\r\n");
+        bytes.extend(Frame::Integer(2).encode());
+        bytes.extend(b"\r\n");
+        let mut connection = receive(bytes).await;
+        assert_eq!(
+            connection.read_frame().await.unwrap(),
+            Some(Frame::Integer(1))
+        );
+        assert_eq!(
+            connection.read_frame().await.unwrap(),
+            Some(Frame::Integer(2))
+        );
+        assert_eq!(connection.read_frame().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_empty_line_inside_a_frame_is_still_an_error() {
+        let mut connection = receive(b"*2\r\n:1\r\n\r\n:2\r\n".to_vec()).await;
+        let error = connection.read_frame().await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]

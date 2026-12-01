@@ -182,7 +182,7 @@ impl Session {
         match command {
             // These don't touch any data, so the router answers them itself.
             Command::Ping(None) => Frame::Simple("PONG".into()),
-            Command::Ping(Some(message)) => Frame::Bulk(message),
+            Command::Ping(Some(message)) | Command::Echo(message) => Frame::Bulk(message),
             Command::Select { index } => execute::select(index),
             Command::Exists { keys } => self.exists(&keys).await,
             command => {
@@ -648,6 +648,7 @@ mod tests {
             Frame::Simple("PONG".into())
         );
         assert_eq!(call(&mut client, &["PING", "hi"]).await, bulk("hi"));
+        assert_eq!(call(&mut client, &["ECHO", "hi"]).await, bulk("hi"));
         assert_eq!(call(&mut client, &["SELECT", "0"]).await, ok());
         assert_eq!(
             call(&mut client, &["SELECT", "3"]).await,

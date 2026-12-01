@@ -12,6 +12,8 @@ use std::fmt;
 pub enum Command {
     /// `PING` or `PING message`
     Ping(Option<Vec<u8>>),
+    /// `ECHO message`. (`redis-cli --pipe` ends with one, and waits for it.)
+    Echo(Vec<u8>),
     /// `GET key`
     Get { key: Vec<u8> },
     /// `SET key value` (no options like EX or NX)
@@ -66,7 +68,10 @@ impl Command {
             | Command::Push { key, .. }
             | Command::Lrange { key, .. }
             | Command::Llen { key } => Some(key),
-            Command::Ping(_) | Command::Select { .. } | Command::Exists { .. } => None,
+            Command::Ping(_)
+            | Command::Echo(_)
+            | Command::Select { .. }
+            | Command::Exists { .. } => None,
         }
     }
 
@@ -83,6 +88,10 @@ impl Command {
                 [] => Ok(Command::Ping(None)),
                 [message] => Ok(Command::Ping(Some(message.clone()))),
                 _ => Err(wrong_number_of_args("ping")),
+            },
+            "echo" => match args {
+                [message] => Ok(Command::Echo(message.clone())),
+                _ => Err(wrong_number_of_args("echo")),
             },
             "get" => match args {
                 [key] => Ok(Command::Get { key: key.clone() }),
@@ -209,6 +218,9 @@ mod tests {
     fn command_names_ignore_case() {
         assert_eq!(parse(&["ping"]), Ok(Command::Ping(None)));
         assert_eq!(parse(&["PiNg"]), Ok(Command::Ping(None)));
+        assert_eq!(parse(&["echo", "hi"]), Ok(Command::Echo(b"hi".to_vec())));
+        assert!(parse(&["ECHO"]).is_err());
+        assert!(parse(&["ECHO", "a", "b"]).is_err());
     }
 
     #[test]

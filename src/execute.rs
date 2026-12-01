@@ -9,7 +9,7 @@ use crate::frame::Frame;
 pub fn execute(command: Command, db: &mut Db) -> Frame {
     match command {
         Command::Ping(None) => Frame::Simple("PONG".into()),
-        Command::Ping(Some(message)) => Frame::Bulk(message),
+        Command::Ping(Some(message)) | Command::Echo(message) => Frame::Bulk(message),
         Command::Get { key } => match db.get(&key) {
             Ok(Some(value)) => Frame::Bulk(value),
             Ok(None) => Frame::Null,
