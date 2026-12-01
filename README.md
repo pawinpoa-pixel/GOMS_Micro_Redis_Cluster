@@ -6,8 +6,8 @@ RESP to clients and forward each command to the node that owns its key; a
 coordinator holds the authoritative ring. Each is a separate process, and
 they talk over TCP.
 
-Work in progress. A node can be added while the cluster is serving (see
-below); remove-node and `cluster-ctl add-node` / `remove-node` come next.
+Work in progress. Nodes can be added and removed while the cluster is
+serving (see below); `cluster-ctl add-node` / `remove-node` come next.
 How keys move without losing writes is in
 [docs/migration.md](docs/migration.md).
 
@@ -39,6 +39,14 @@ it answers once the keys have moved, with how many did:
 
 ```bash
 redis-cli -p 7400 CLUSTER ADDNODE "$(scripts/start-node.sh | tail -1)"
+```
+
+Removing a node works the same way. Once it answers, the node serves
+nothing and owes no replies, so it can be stopped:
+
+```bash
+redis-cli -p 7400 CLUSTER REMOVENODE 127.0.0.1:7401
+kill "$(cat run/node-7401.pid)"
 ```
 
 ## Test it

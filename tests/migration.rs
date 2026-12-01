@@ -97,9 +97,18 @@ struct Cluster {
 
 /// `count` storage nodes, a coordinator, and two routers, all at epoch 1.
 async fn start_cluster(count: usize) -> Cluster {
+    start_cluster_with(count, None).await
+}
+
+/// Like `start_cluster`, but if `slow` is given, keys can only be sent to
+/// the nodes slowly (see `start_node_behind_slow_link`).
+async fn start_cluster_with(count: usize, slow: Option<Duration>) -> Cluster {
     let mut nodes = Vec::new();
     for _ in 0..count {
-        nodes.push(start_node().await);
+        nodes.push(match slow {
+            Some(delay) => start_node_behind_slow_link(delay).await,
+            None => start_node().await,
+        });
     }
     let view = View {
         epoch: 1,
@@ -146,6 +155,15 @@ async fn add_node(coordinator: &str, node: &str) -> Frame {
     .await
 }
 
+/// Asks the coordinator to remove `node`; returns its reply.
+async fn remove_node(coordinator: &str, node: &str) -> Frame {
+    call(
+        &mut connect(coordinator).await,
+        &["CLUSTER", "REMOVENODE", node],
+    )
+    .await
+}
+
 fn bulk(text: &str) -> Frame {
     Frame::Bulk(text.as_bytes().to_vec())
 }
@@ -156,18 +174,44 @@ fn bulk(text: &str) -> Frame {
 struct Acked {
     strings: HashMap<String, String>,
     lists: HashMap<String, Vec<String>>,
-    /// Writes acknowledged while the add-node was running.
+    /// Writes acknowledged while the change was running.
     during_change: usize,
 }
 
-/// The main test. Writers keep setting strings and pushing to lists
-/// through both routers while a fourth node is added. Afterwards every
-/// acknowledged write must be there exactly once (a lost SET would show
-/// an old value; a lost or doubled RPUSH would show in the list), and every
-/// key must be held by exactly one node: its owner in the new ring.
+/// The main tests. Writers keep setting strings and pushing to lists
+/// through both routers while a node is added to 3, or one of 4 is removed.
+/// Afterwards every acknowledged write must be there exactly once (a lost SET
+/// would show an old value; a lost or doubled RPUSH would show in the list),
+/// and every key must be held by exactly one node: its owner in the new ring.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn adding_a_node_under_load_loses_no_acknowledged_write() {
-    let cluster = start_cluster(3).await;
+    change_under_load(Kind::Add).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn removing_a_node_under_load_loses_no_acknowledged_write() {
+    change_under_load(Kind::Remove).await;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Add,
+    Remove,
+}
+
+/// On one machine, a source's `IMPORT` nearly always beats a command sent
+/// on to the destination by `ASK`; slowing `IMPORT`s down widens the moment
+/// in which a wrong node could serve a moving key (see
+/// `start_node_behind_slow_link`).
+const SLOW_LINK: Duration = Duration::from_millis(2);
+
+async fn change_under_load(kind: Kind) {
+    // For remove-node every node may receive keys, so all are slow to send
+    // to; for add-node only the new one receives.
+    let cluster = match kind {
+        Kind::Add => start_cluster(3).await,
+        Kind::Remove => start_cluster_with(4, Some(SLOW_LINK)).await,
+    };
 
     // Keys that just sit there, so there is plenty to move.
     let mut loader = connect(&cluster.routers[0]).await;
@@ -180,24 +224,38 @@ async fn adding_a_node_under_load_loses_no_acknowledged_write() {
         );
     }
 
-    // The node to add. Its address decides which keys will move, so the
+    // The node to add or remove. It decides which keys will move, so the
     // writers can aim at those: a write can only go wrong on a key that is
     // moving, in the moment between its old node handing it over and its new
     // node storing it.
-    let (new_address, new_node) = start_node_behind_slow_link(Duration::from_millis(2)).await;
     let old_view = view::fetch(&cluster.coordinator).await.unwrap();
-    let next_ring = old_view.ring.with_node(&new_address);
+    let mut everyone = cluster.nodes.clone();
+    let (node, next_ring) = match kind {
+        Kind::Add => {
+            let (address, node) = start_node_behind_slow_link(SLOW_LINK).await;
+            everyone.push((address.clone(), node));
+            let next_ring = old_view.ring.with_node(&address);
+            (address, next_ring)
+        }
+        Kind::Remove => {
+            let address = cluster.nodes[0].0.clone();
+            let next_ring = old_view.ring.without_node(&address);
+            (address, next_ring)
+        }
+    };
+    let moves =
+        |key: &String| old_view.ring.owner(key.as_bytes()) != next_ring.owner(key.as_bytes());
     let moving_keys = |prefix: String, count: usize| -> Vec<String> {
         let mut keys: Vec<String> = (0..)
             .map(|i| format!("{prefix}:{i}"))
-            .filter(|key| next_ring.owner(key.as_bytes()) == Some(new_address.as_str()))
+            .filter(moves)
             .take(count * 3 / 4)
             .collect();
         // And a few that stay put, for comparison.
         keys.extend(
             (0..)
                 .map(|i| format!("{prefix}:{i}"))
-                .filter(|key| next_ring.owner(key.as_bytes()) != Some(new_address.as_str()))
+                .filter(|key| !moves(key))
                 .take(count - keys.len()),
         );
         keys
@@ -255,11 +313,14 @@ async fn adding_a_node_under_load_loses_no_acknowledged_write() {
         }));
     }
 
-    // Let the writers get going, then add a node while they run.
+    // Let the writers get going, then make the change while they run.
     tokio::time::sleep(Duration::from_millis(50)).await;
     changing.store(true, Ordering::SeqCst);
     let started = Instant::now();
-    let reply = add_node(&cluster.coordinator, &new_address).await;
+    let reply = match kind {
+        Kind::Add => add_node(&cluster.coordinator, &node).await,
+        Kind::Remove => remove_node(&cluster.coordinator, &node).await,
+    };
     let took = started.elapsed();
     changing.store(false, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -270,10 +331,10 @@ async fn adding_a_node_under_load_loses_no_acknowledged_write() {
         acked.push(writer.await.unwrap());
     }
     let Frame::Integer(moved) = reply else {
-        panic!("add-node failed: {reply:?}");
+        panic!("{kind:?} failed: {reply:?}");
     };
     let during: usize = acked.iter().map(|a| a.during_change).sum();
-    eprintln!("moved {moved} keys in {took:?}; {during} writes acknowledged meanwhile");
+    eprintln!("{kind:?}: moved {moved} keys in {took:?}; {during} writes acknowledged meanwhile");
     assert_eq!(errors.load(Ordering::SeqCst), 0, "some commands failed");
     assert!(moved > 1000, "only {moved} keys moved");
     assert!(during > 100, "only {during} writes overlapped the change");
@@ -302,12 +363,11 @@ async fn adding_a_node_under_load_loses_no_acknowledged_write() {
         assert_eq!(call(&mut readers[0], &["GET", &key]).await, bulk(&key));
     }
 
-    // Every key is held by exactly one node: the owner in the new ring.
+    // Every key is held by exactly one node: the owner in the new ring. (A
+    // removed node has the new view too, so it holds and serves nothing.)
     let new_view = view::fetch(&cluster.coordinator).await.unwrap();
     assert_eq!(new_view.epoch, 2);
-    assert!(new_view.ring.contains(&new_address));
-    let mut everyone = cluster.nodes.clone();
-    everyone.push((new_address.clone(), new_node));
+    assert_eq!(new_view.ring, next_ring);
     let total_keys: u64 = everyone.iter().map(|(_, node)| node.info().keys).sum();
     let written: usize = acked.iter().map(|a| a.strings.len() + a.lists.len()).sum();
     assert_eq!(
@@ -445,4 +505,51 @@ async fn status_shows_the_new_node_and_its_keys() {
     assert_eq!(counts.len(), 3);
     assert_eq!(counts[&fresh], moved as u64);
     assert_eq!(counts.values().sum::<u64>(), 1000);
+}
+
+#[tokio::test]
+async fn only_a_member_can_be_removed_and_never_the_last() {
+    let cluster = start_cluster(2).await;
+    let mut loader = connect(&cluster.routers[0]).await;
+    for i in 0..500 {
+        call(&mut loader, &["SET", &format!("k{i}"), "v"]).await;
+    }
+    let (a, b) = (&cluster.nodes[0].0, &cluster.nodes[1].0);
+
+    let reply = remove_node(&cluster.coordinator, "127.0.0.1:1").await;
+    assert!(
+        matches!(&reply, Frame::Error(e) if e.contains("not in the cluster")),
+        "{reply:?}"
+    );
+
+    // Down to one node: every key ends up on it.
+    let Frame::Integer(moved) = remove_node(&cluster.coordinator, a).await else {
+        panic!("remove-node failed");
+    };
+    assert!(moved > 0);
+    assert_eq!(cluster.nodes[0].1.info().keys, 0);
+    assert_eq!(cluster.nodes[1].1.info().keys, 500);
+
+    // The last one can't go: there'd be nowhere to put its keys.
+    let reply = remove_node(&cluster.coordinator, b).await;
+    assert!(
+        matches!(&reply, Frame::Error(e) if e.contains("last storage node")),
+        "{reply:?}"
+    );
+    // And a node that has been removed isn't fresh, so it can't simply be
+    // added back (it would have to be restarted empty first).
+    let reply = add_node(&cluster.coordinator, a).await;
+    assert!(
+        matches!(&reply, Frame::Error(e) if e.contains("not a fresh node")),
+        "{reply:?}"
+    );
+
+    let view = view::fetch(&cluster.coordinator).await.unwrap();
+    assert_eq!(view.epoch, 2);
+    for i in (0..500).step_by(7) {
+        assert_eq!(
+            call(&mut loader, &["GET", &format!("k{i}")]).await,
+            bulk("v")
+        );
+    }
 }

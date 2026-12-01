@@ -2,8 +2,8 @@
 //! membership changes.
 //!
 //! The view it starts with is installed on every node. After that it changes
-//! only through `CLUSTER ADDNODE` (and, in a later stage, `REMOVENODE`), one
-//! change at a time, following `docs/migration.md`. It also answers
+//! only through `CLUSTER ADDNODE` and `CLUSTER REMOVENODE`, one change at a
+//! time, following `docs/migration.md`. It also answers
 //! cluster-ctl's `CLUSTER STATUS`, by asking each storage node how many keys
 //! it holds.
 //!
@@ -20,6 +20,7 @@ use crate::net;
 use crate::server::read_command;
 use crate::status::{NodeInfo, Status};
 use crate::view::View;
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -54,6 +55,40 @@ enum Change {
         next: View,
         why: String,
     },
+}
+
+/// A membership change cluster-ctl can ask for.
+#[derive(Debug, Clone, PartialEq)]
+enum Membership {
+    Add(String),
+    Remove(String),
+}
+
+impl Membership {
+    /// Fails if the change makes no sense for the cluster as it is.
+    fn check(&self, view: &View) -> Result<(), String> {
+        match self {
+            Membership::Add(node) if view.ring.contains(node) => {
+                Err(format!("ERR {node} is already in the cluster"))
+            }
+            Membership::Remove(node) if !view.ring.contains(node) => {
+                Err(format!("ERR {node} is not in the cluster"))
+            }
+            Membership::Remove(_) if view.ring.nodes().count() == 1 => {
+                Err("ERR that is the last storage node: there is nowhere to move its keys".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl std::fmt::Display for Membership {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Membership::Add(node) => write!(f, "adding {node}"),
+            Membership::Remove(node) => write!(f, "removing {node}"),
+        }
+    }
 }
 
 /// Why a change failed, and whether it had already changed anything.
@@ -106,6 +141,10 @@ impl Coordinator {
                     Ok(moved) => Frame::Integer(moved as i64),
                     Err(why) => Frame::Error(why),
                 },
+                Ok(Internal::RemoveNode(node)) => match self.remove_node(&node).await {
+                    Ok(moved) => Frame::Integer(moved as i64),
+                    Err(why) => Frame::Error(why),
+                },
                 Ok(_) => Frame::Error("ERR the coordinator doesn't take that command".into()),
                 Err(e) => e.into_frame(),
             };
@@ -125,12 +164,28 @@ impl Coordinator {
     /// the change has finished. See "add-node, step by step" in
     /// `docs/migration.md`; the steps are numbered as there.
     pub async fn add_node(&self, node: &str) -> Result<u64, String> {
+        self.change_membership(Membership::Add(node.to_string()))
+            .await
+    }
+
+    /// Takes `node` out of the cluster, moving all its keys to the nodes
+    /// that take them over, and returns how many keys moved. Returns once the
+    /// node serves nothing and owes no replies, so it can then be shut down.
+    pub async fn remove_node(&self, node: &str) -> Result<u64, String> {
+        self.change_membership(Membership::Remove(node.to_string()))
+            .await
+    }
+
+    async fn change_membership(&self, membership: Membership) -> Result<u64, String> {
         let view = self.view();
         let next = View {
             epoch: view.epoch + 1,
-            ring: view.ring.with_node(node),
+            ring: match &membership {
+                Membership::Add(node) => view.ring.with_node(node),
+                Membership::Remove(node) => view.ring.without_node(node),
+            },
         };
-        let what = format!("adding {node}");
+        let what = membership.to_string();
 
         // 1. One change at a time.
         let resuming = {
@@ -145,10 +200,10 @@ impl Coordinator {
                         "ERR {what} did not finish: run that again to finish it first"
                     ));
                 }
-                Change::Idle if view.ring.contains(node) => {
-                    return Err(format!("ERR {node} is already in the cluster"));
+                Change::Idle => {
+                    membership.check(&view)?;
+                    false
                 }
-                Change::Idle => false,
             };
             *change = Change::Running {
                 what: what.clone(),
@@ -157,7 +212,7 @@ impl Coordinator {
             resuming
         };
 
-        let result = self.carry_out_add(node, &view, &next, resuming).await;
+        let result = self.carry_out(&membership, &view, &next, resuming).await;
 
         let mut change = self.change.lock().unwrap();
         match result {
@@ -185,32 +240,40 @@ impl Coordinator {
         }
     }
 
-    async fn carry_out_add(
+    async fn carry_out(
         &self,
-        node: &str,
+        membership: &Membership,
         view: &View,
         next: &View,
         resuming: bool,
     ) -> Result<u64, Failed> {
-        // 2. Check it is the node it says it is, and fresh (an empty node can't
-        //    bring back old data). Then give it the current view, so that it
-        //    knows the ring too; it isn't in it, so it still owns nothing.
-        //    (When finishing a stuck change, it isn't fresh any more.)
-        if !resuming {
-            check_fresh(node).await.map_err(Failed::before_start)?;
+        // 2. (add-node) Check the new node is the node it says it is, and
+        //    fresh (an empty node can't bring back old data). Then give it the
+        //    current view, so that it knows the ring too; it isn't in it, so
+        //    it still owns nothing. (When finishing a stuck change, it isn't
+        //    fresh any more.)
+        if let Membership::Add(node) = membership {
+            if !resuming {
+                check_fresh(node).await.map_err(Failed::before_start)?;
+            }
+            install(node, view)
+                .await
+                .map_err(|e| Failed::before_start(format!("ERR {e}")))?;
         }
-        install(node, view)
-            .await
-            .map_err(|e| Failed::before_start(format!("ERR {e}")))?;
+        // Everyone taking part: the old nodes and the new one, or, for
+        // remove-node, the old nodes (the leaving node included).
+        let everyone: BTreeSet<&str> = view.ring.nodes().chain(next.ring.nodes()).collect();
 
         // 3. Start the transition everywhere, and wait for every node.
         let begin = Internal::Begin(next.clone()).to_words();
-        tell_all(next.ring.nodes(), &begin, Some(REPLY_PATIENCE))
+        tell_all(everyone.iter().copied(), &begin, Some(REPLY_PATIENCE))
             .await
             .map_err(Failed::after_start)?;
 
-        // 4. Every old node sends its moving keys, all at once. This takes as
-        //    long as it takes, so there is no time limit.
+        // 4. Every old node sends its moving keys, all at once (one that loses
+        //    none answers at once). This takes as long as it takes, so there
+        //    is no time limit. A node that is leaving answers only once it
+        //    owes no replies.
         let migrate = Internal::Migrate(next.epoch).to_words();
         let replies = tell_all(view.ring.nodes(), &migrate, None)
             .await
@@ -224,9 +287,11 @@ impl Coordinator {
             .sum();
 
         // 5. End the transition everywhere, and only then hand out the new
-        //    view, so routers are never ahead of the nodes.
+        //    view, so routers are never ahead of the nodes. A node that is
+        //    leaving gets the new view too: it then owns nothing, and sends a
+        //    router that is behind on to the new owner with MOVED.
         let set_view = Internal::SetView(next.clone()).to_words();
-        tell_all(next.ring.nodes(), &set_view, Some(REPLY_PATIENCE))
+        tell_all(everyone.iter().copied(), &set_view, Some(REPLY_PATIENCE))
             .await
             .map_err(Failed::after_start)?;
         *self.view.lock().unwrap() = next.clone();
@@ -235,20 +300,24 @@ impl Coordinator {
 
     /// The epoch, and each storage node with how many keys it holds. The
     /// nodes are asked at the same time, so one slow node doesn't add up.
-    /// During a change, the nodes are those of the view it is moving to, so
-    /// a node being added shows up with the keys it has received so far.
+    /// During a change, the nodes of both views are listed, so a node being
+    /// added or removed shows how many keys it has so far.
     pub async fn status(&self) -> Status {
         let view = self.view();
-        let (change, nodes_view) = match &*self.change.lock().unwrap() {
-            Change::Idle => (None, view.clone()),
-            Change::Running { what, next } => (Some(format!("{what}: moving keys")), next.clone()),
-            Change::Stuck { what, next, why } => {
-                (Some(format!("{what} did not finish: {why}")), next.clone())
+        let (change, next) = match &*self.change.lock().unwrap() {
+            Change::Idle => (None, None),
+            Change::Running { what, next } => {
+                (Some(format!("{what}: moving keys")), Some(next.clone()))
             }
+            Change::Stuck { what, next, why } => (
+                Some(format!("{what} did not finish: {why}")),
+                Some(next.clone()),
+            ),
         };
-        let asks: Vec<_> = nodes_view
-            .ring
-            .nodes()
+        let mut nodes: BTreeSet<&str> = view.ring.nodes().collect();
+        nodes.extend(next.iter().flat_map(|next| next.ring.nodes()));
+        let asks: Vec<_> = nodes
+            .into_iter()
             .map(|node| {
                 let node = node.to_string();
                 tokio::spawn(async move {

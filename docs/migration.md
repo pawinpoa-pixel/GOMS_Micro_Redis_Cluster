@@ -2,8 +2,9 @@
 
 This is the plan for `cluster-ctl add-node` and `remove-node`. It was
 written before any of it was built, and says which messages are sent, in
-what order, and why no acknowledged write can be lost. add-node is now built
-(stage 8); the details settled while building it are listed in
+what order, and why no acknowledged write can be lost. add-node and
+remove-node are now built (stages 8 and 9); the details settled while
+building them are listed in
 [Settled while building](#settled-while-building), and the steps below
 name the code that carries them out. The README will take its argument from
 here.
@@ -169,8 +170,10 @@ each is a decision about the protocol, so they are listed here.
 - **Batch size.** At most 100 keys or 1 MB per batch, set by
   `storage-node --batch-keys`. A batch never splits the keys at one ring
   position.
-- **During a change, `status` lists the nodes of the view being moved to**,
-  so the new node shows up with the keys it has received so far.
+- **During a change, `status` lists the nodes of both views**, so a node
+  being added or removed shows how many keys it has so far.
+- **A removed node can't simply be added back.** It isn't fresh any more
+  (it has epoch E+1), so it has to be restarted empty first.
 
 ## How it is tested
 
@@ -179,33 +182,65 @@ each is a decision about the protocol, so they are listed here.
   served by exactly one of them, with every write it was given.
 - `tests/migration.rs` runs nodes, a coordinator and two routers over TCP,
   with eight clients writing (mostly `RPUSH`, so a lost or doubled write
-  shows for good) to keys that are about to move, while a node is added. It
-  then checks every acknowledged write, and that each key is on exactly its
-  new owner. The new node sits behind a proxy that slows down only `IMPORT`
-  traffic. On one machine an `IMPORT` nearly always arrives before a
-  command sent there by `ASK`, so without the slow link this test passed
-  even with the destination serving keys before they arrived.
+  shows for good) to keys that are about to move, while a node is added to
+  three, or one of four is removed. It then checks every acknowledged
+  write, and that each key is on exactly its new owner. Every node that
+  receives keys sits behind a proxy that slows down only `IMPORT` traffic.
+  On one machine an `IMPORT` nearly always arrives before a command sent
+  there by `ASK`, so without the slow link this test passed even with the
+  destination serving keys before they arrived.
 - To check that these tests can fail, three bugs were planted one at a
   time: the destination serves a moving key before it arrives; the source
   keeps serving a key it has taken out; the source stops serving only after
-  the `IMPORT` is confirmed ("copy, then delete"). Each made the end-to-end
-  test fail in every run.
+  the `IMPORT` is confirmed ("copy, then delete"). Each made both the
+  add-node and the remove-node test fail in every run.
+- `src/node.rs` checks that a leaving node doesn't answer `MIGRATE` while
+  it owes a reply (that test fails if the wait is taken out), and that a
+  node that stays doesn't wait.
+- With the real binaries and `redis-benchmark` running 100 clients, a node
+  was removed (about 72,000 keys moved in 0.6 s) and its process killed at
+  once; the benchmark saw no errors, and 200,000 known keys all read back
+  correctly through both routers.
 
 ## remove-node, step by step
 
-The same, with ring R − X, and X as the only source. Two differences:
+The same, with ring R − X, and X as the only source (`Coordinator::carry_out`
+runs both). The coordinator refuses to remove a node that isn't in the ring,
+or the last one (its keys would have nowhere to go). Three differences:
 
+- There is no step 2: X is already known.
 - X has several destinations. Each batch goes to every destination, possibly
-  with no keys, so that each one's `received_below[X]` keeps up.
+  with no keys, so that each one's `received_below[X]` keeps up. A batch is
+  sent to all of them at once, each over its own connection; each
+  destination still gets X's batches one at a time, in order.
 - **X must send every reply before it reports done.** The router assumes
   that a node which has left the ring cannot have run a command whose
   connection then broke (see `route` in `src/router.rs`). That holds only
   if X never exits between running a command and replying to it. So before
   X answers `CLUSTER MIGRATE`, it waits until every data command it ran has
-  had its reply written. (A count of commands between "ran" and "reply
-  written" does this. Replies to refused commands don't matter: a refused
-  command never ran.) After `remove-node` returns, X serves nothing and owes
-  no replies, so it can be shut down safely, as the assignment requires.
+  had its reply written. Each data command that runs is counted, under the
+  node's lock, as a reply owed (`ReplyOwed` in `src/node.rs`), and stops
+  counting once its reply is written. Once X has sent its last batch it
+  serves no key, so nothing new is counted and the count only goes down.
+  (Replies to refused commands don't matter: a refused command never ran.)
+  Only a node that is leaving waits: one that stays always owes some reply
+  under load, and doesn't need to.
+
+At step 5, X gets `SETVIEW E+1` like everyone else. It then owns nothing,
+so a router that is still behind gets `MOVED E+1` from it and catches up.
+After `remove-node` returns, X serves nothing and owes no replies, so it can
+be shut down safely, as the assignment requires.
+
+**Why "written" is enough, even if X is then shut down at once.** A
+written reply sits in the kernel's send buffer. When a process exits, the
+kernel still sends what is buffered, then closes the connection, unless the
+connection also has bytes the process never read, in which case it may
+reset it and drop the buffer. A router sends a node one command at a time
+and waits for each reply. So on any one connection, either X still owes a
+reply (and the router has sent nothing since, so there is nothing unread,
+and the reply is delivered), or the router has its reply (and anything
+unread is a command X never ran, which the router can safely send to the
+new owner once it sees X has left the ring).
 
 ## One key, from start to finish
 
@@ -351,8 +386,8 @@ wrong, so these are the assumptions the argument rests on:
   `TRYAGAIN` in the router, and add-node in the coordinator. Tests drive a
   migration with traffic running and check every acknowledged write
   afterwards.
-- **Stage 9:** remove-node, including waiting for every reply before
-  reporting done.
+- **Stage 9 (done):** remove-node, including waiting for every reply
+  before reporting done.
 - **Stage 10:** `cluster-ctl add-node` / `remove-node`, and progress in
   `status`.
 - **Stage 11:** pass mrc-check.

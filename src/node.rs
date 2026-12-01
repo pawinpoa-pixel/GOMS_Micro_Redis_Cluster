@@ -23,6 +23,7 @@ use crate::status::NodeInfo;
 use crate::view::View;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -47,6 +48,27 @@ pub struct Node {
     id: Arc<str>,
     state: Arc<Mutex<State>>,
     batch: Budget,
+    /// How many data commands have run whose replies haven't been written
+    /// yet (see `ReplyOwed`).
+    unreplied: Arc<AtomicUsize>,
+}
+
+/// A reply the node owes: a data command has run, and its reply hasn't been
+/// written to the connection yet. Drop it once the reply is written (or the
+/// connection is gone).
+///
+/// A node that is leaving the ring waits until it owes nothing before it
+/// reports its part done. Routers rely on that: when a connection to a node
+/// breaks and the node has left the ring, they resend the command to the new
+/// owner, which is only safe if a node that has left never ran a command
+/// without writing its reply first. (See "remove-node" in the design.)
+#[must_use = "drop it once the reply is written"]
+pub struct ReplyOwed(Arc<AtomicUsize>);
+
+impl Drop for ReplyOwed {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AtomicOrdering::SeqCst);
+    }
 }
 
 struct State {
@@ -282,6 +304,7 @@ impl Node {
                 transition: None,
             })),
             batch,
+            unreplied: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -299,6 +322,12 @@ impl Node {
 
     /// Runs a client command, unless we shouldn't serve one of its keys.
     pub fn run(&self, command: Command) -> Frame {
+        self.run_owing(command).0
+    }
+
+    /// Like `run`, but if the command ran on a key, also returns the reply
+    /// it now owes, to be dropped once the reply has been written.
+    pub fn run_owing(&self, command: Command) -> (Frame, Option<ReplyOwed>) {
         let mut state = self.lock();
 
         let keys: Vec<&[u8]> = match &command {
@@ -310,13 +339,20 @@ impl Node {
             // PING and SELECT have no key, so they're never refused.
             other => other.key().into_iter().collect(),
         };
-        for key in keys {
+        for key in &keys {
             if let Some(refusal) = state.refusal(&self.id, key) {
-                return refusal.to_frame();
+                return (refusal.to_frame(), None);
             }
         }
 
-        execute(command, &mut state.db)
+        // Counted under the lock, so a node that has just handed over its
+        // last keys knows no command it ran can be missing from the count.
+        // (PING, ECHO and SELECT touch no data, so they don't matter.)
+        let owed = (!keys.is_empty()).then(|| {
+            self.unreplied.fetch_add(1, AtomicOrdering::SeqCst);
+            ReplyOwed(self.unreplied.clone())
+        });
+        (execute(command, &mut state.db), owed)
     }
 
     /// Runs one of the commands our own processes send (see `internal.rs`).
@@ -334,7 +370,7 @@ impl Node {
                     Err(message) => Frame::Error(message),
                 };
             }
-            Internal::Status | Internal::AddNode(_) => Err(
+            Internal::Status | Internal::AddNode(_) | Internal::RemoveNode(_) => Err(
                 "ERR this is a storage node: send membership commands to the coordinator".into(),
             ),
         };
@@ -508,6 +544,7 @@ impl Node {
     /// `in_flight`, and running `MIGRATE` again carries on from there. If
     /// the node has already installed `epoch`, there is nothing left to do.
     pub async fn migrate(&self, epoch: u64) -> Result<u64, String> {
+        let leaving;
         {
             let mut state = self.lock();
             if state.view.epoch == epoch && state.transition.is_none() {
@@ -519,6 +556,7 @@ impl Node {
                         return Err("ERR this node is already sending its keys".into());
                     }
                     transition.migrating = true;
+                    leaving = !transition.next.ring.contains(&self.id);
                 }
                 _ => {
                     return Err(format!(
@@ -529,10 +567,24 @@ impl Node {
         }
 
         let result = self.send_moving_keys().await;
+        if result.is_ok() && leaving {
+            self.wait_until_every_reply_is_written().await;
+        }
         if let Some(transition) = &mut self.lock().transition {
             transition.migrating = false;
         }
         result
+    }
+
+    /// For a node leaving the ring, once all its keys are gone: waits until
+    /// every data command it ran has had its reply written. It serves no
+    /// key any more, so no new command can add to the count, and the count
+    /// only goes down. Writing a reply only waits for room in the kernel's
+    /// send buffer, so this is quick, even if a router is paused.
+    async fn wait_until_every_reply_is_written(&self) {
+        while self.unreplied.load(AtomicOrdering::SeqCst) > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     async fn send_moving_keys(&self) -> Result<u64, String> {
@@ -554,12 +606,30 @@ impl Node {
                 }
             };
 
-            // Without the lock: hand the batch to each destination, one at a
-            // time over one connection each, waiting for each OK.
+            // Without the lock: hand the batch to every destination at once,
+            // each over its own connection, and wait for every OK. Each
+            // destination still gets its batches one at a time, in order,
+            // which is all the design needs (assumption 2).
+            let mut sends = tokio::task::JoinSet::new();
             for (destination, entries) in &batch.entries {
                 let mut words = vec![b"CLUSTER".to_vec(), b"IMPORT".to_vec()];
                 words.extend(migration::import_words(&self.id, batch.below, entries));
-                send_import(&mut links, destination, &words).await?;
+                let mut link = links.remove(destination);
+                let destination = destination.clone();
+                sends.spawn(async move {
+                    let result = send_import(&mut link, &destination, &words).await;
+                    (destination, link, result)
+                });
+            }
+            // On an error we return at once, which stops the other sends
+            // (dropping a JoinSet aborts its tasks). That's safe: the batch
+            // stays in flight, and sending an IMPORT again is harmless.
+            while let Some(done) = sends.join_next().await {
+                let (destination, link, result) = done.expect("sending doesn't panic");
+                if let Some(link) = link {
+                    links.insert(destination, link);
+                }
+                result?;
             }
 
             sent += batch.len() as u64;
@@ -570,22 +640,24 @@ impl Node {
     }
 }
 
-/// Sends one `IMPORT` to `destination` until it is confirmed, reconnecting
-/// if the connection fails. Sending it twice is harmless (see `Node::import`).
+/// Sends one `IMPORT` to `destination` over `link` until it is confirmed,
+/// connecting again if the connection fails. Sending it twice is harmless
+/// (see `Node::import`).
 async fn send_import(
-    links: &mut HashMap<String, Client>,
+    link: &mut Option<Client>,
     destination: &str,
     words: &[Vec<u8>],
 ) -> Result<(), String> {
     let deadline = Instant::now() + IMPORT_PATIENCE;
     let mut pause = Duration::from_millis(10);
     loop {
-        let reply = match links.get_mut(destination) {
+        let reply = match link {
             Some(client) => client.call_within(IMPORT_REPLY_PATIENCE, words).await,
             None => match Client::connect(destination).await {
                 Ok(client) => {
-                    let client = links.entry(destination.to_string()).or_insert(client);
-                    client.call_within(IMPORT_REPLY_PATIENCE, words).await
+                    link.insert(client)
+                        .call_within(IMPORT_REPLY_PATIENCE, words)
+                        .await
                 }
                 Err(e) => Err(e),
             },
@@ -596,7 +668,7 @@ async fn send_import(
                 return Err(format!("ERR {destination} refused the keys: {other:?}"));
             }
             Err(e) => {
-                links.remove(destination);
+                *link = None;
                 if Instant::now() >= deadline {
                     return Err(format!("ERR cannot hand keys to {destination}: {e}"));
                 }
@@ -1016,6 +1088,83 @@ mod tests {
         let fresh = Node::new(ME);
         fresh.set_view(view(1, &[ME])).unwrap();
         assert!(fresh.begin(view(3, &[ME, NEW])).is_err());
+    }
+
+    #[test]
+    fn only_commands_that_ran_on_a_key_owe_a_reply() {
+        let node = Node::new(ME);
+        let old = view(1, &[ME, OTHER]);
+        node.set_view(old.clone()).unwrap();
+        let (_, owed) = node.run_owing(set(&key_owned_by(&old, ME), "v"));
+        assert!(owed.is_some());
+        assert_eq!(node.unreplied.load(AtomicOrdering::SeqCst), 1);
+        drop(owed);
+        assert_eq!(node.unreplied.load(AtomicOrdering::SeqCst), 0);
+        // Refused, or touching no data: nothing owed.
+        assert!(
+            node.run_owing(set(&key_owned_by(&old, OTHER), "v"))
+                .1
+                .is_none()
+        );
+        assert!(node.run_owing(Command::Ping(None)).1.is_none());
+    }
+
+    /// Starts a node that serves on a free port; returns it and its address.
+    async fn serving_node() -> (Node, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let node = Node::new(&address);
+        tokio::spawn(crate::server::run(listener, node.clone()));
+        (node, address)
+    }
+
+    #[tokio::test]
+    async fn a_leaving_node_reports_done_only_once_every_reply_is_written() {
+        let (stays, other) = serving_node().await;
+        let leaves = Node::new(ME); // it only sends, so it needn't listen
+        let old = view(1, &[ME, &other]);
+        let next = view(2, &[&other]);
+        leaves.set_view(old.clone()).unwrap();
+        stays.set_view(old.clone()).unwrap();
+        let key = key_owned_by(&old, ME);
+        // A command has run, and its reply hasn't been written yet.
+        let (reply, owed) = leaves.run_owing(set(&key, "v"));
+        assert_eq!(reply, ok());
+
+        leaves.begin(next.clone()).unwrap();
+        stays.begin(next).unwrap();
+        let migrating = leaves.clone();
+        let migrate = tokio::spawn(async move { migrating.migrate(2).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The key has been handed over; only the reply is outstanding.
+        assert_eq!(stays.run(get(&key)), Frame::Bulk(bytes("v")));
+        assert!(
+            !migrate.is_finished(),
+            "it reported done while owing a reply"
+        );
+
+        drop(owed);
+        let done = tokio::time::timeout(Duration::from_secs(2), migrate).await;
+        assert_eq!(done.expect("it never reported done").unwrap(), Ok(1));
+    }
+
+    #[tokio::test]
+    async fn a_node_that_stays_does_not_wait_for_replies() {
+        // Under load a staying node always owes some reply, so waiting would
+        // never end. Only a leaving node needs to wait.
+        let (new, other) = serving_node().await;
+        let stays = Node::new(ME);
+        let old = view(1, &[ME]);
+        let next = view(2, &[ME, &other]);
+        stays.set_view(old.clone()).unwrap();
+        new.set_view(old).unwrap();
+        let kept = key_owned_by(&next, ME);
+        let (_, owed) = stays.run_owing(set(&kept, "v"));
+        stays.begin(next.clone()).unwrap();
+        new.begin(next).unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(2), stays.migrate(2)).await;
+        assert!(matches!(done, Ok(Ok(_))), "{done:?}");
+        drop(owed);
     }
 
     #[test]

@@ -32,7 +32,12 @@ async fn handle_client(socket: TcpStream, node: Node) -> io::Result<()> {
             }
         } else {
             match Command::from_frame(frame) {
-                Ok(command) => node.run(command),
+                Ok(command) => {
+                    let (reply, owed) = node.run_owing(command);
+                    connection.write_frame(&reply).await?;
+                    drop(owed); // the reply is written (see `ReplyOwed`)
+                    continue;
+                }
                 // A bad command gets an error reply, but the client stays connected.
                 Err(e) => e.into_frame(),
             }

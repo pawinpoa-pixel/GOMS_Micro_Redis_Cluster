@@ -27,6 +27,10 @@ pub enum Internal {
     /// `CLUSTER ADDNODE host:port`: cluster-ctl asking the coordinator to
     /// add a fresh storage node. Answered once the change has finished.
     AddNode(String),
+    /// `CLUSTER REMOVENODE host:port`: cluster-ctl asking the coordinator to
+    /// take a storage node out. Answered once the node serves nothing and
+    /// owes no replies.
+    RemoveNode(String),
     /// `CLUSTER BEGIN epoch vnodes node...`: the coordinator telling a node
     /// to start the transition to this (next) view.
     Begin(View),
@@ -72,6 +76,9 @@ impl Internal {
             (Some(b"ADDNODE"), [node]) => String::from_utf8(node.clone())
                 .map(Internal::AddNode)
                 .map_err(|_| CommandError::new("ERR the node address is not text")),
+            (Some(b"REMOVENODE"), [node]) => String::from_utf8(node.clone())
+                .map(Internal::RemoveNode)
+                .map_err(|_| CommandError::new("ERR the node address is not text")),
             (Some(b"IMPORT"), import) => Import::from_words(import)
                 .map(Internal::Import)
                 .map_err(|e| CommandError::new(format!("ERR bad import: {e}"))),
@@ -104,6 +111,10 @@ impl Internal {
             }
             Internal::AddNode(node) => {
                 words.push(b"ADDNODE".to_vec());
+                words.push(node.as_bytes().to_vec());
+            }
+            Internal::RemoveNode(node) => {
+                words.push(b"REMOVENODE".to_vec());
                 words.push(node.as_bytes().to_vec());
             }
             Internal::Import(import) => {
@@ -172,6 +183,7 @@ mod tests {
             Internal::Info,
             Internal::Status,
             Internal::AddNode("b:2".into()),
+            Internal::RemoveNode("b:2".into()),
             Internal::Begin(view),
             Internal::Migrate(2),
             Internal::Import(import),
