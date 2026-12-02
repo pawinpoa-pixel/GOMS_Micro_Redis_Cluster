@@ -36,23 +36,9 @@ fn free_ports(count: usize) -> Vec<u16> {
         .collect()
 }
 
-/// Runs `command` to the end, failing the test if that takes more than
-/// 30 s. Its output is read through pipes until they close, like mrc-check
-/// does: a script whose background process kept its output open would
-/// never finish here.
+/// Runs `command` to the end and fails the test unless it exits with 0.
 fn run(command: &mut Command) -> Output {
-    let child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let (done, finished) = mpsc::channel();
-    std::thread::spawn(move || done.send(child.wait_with_output()));
-    let output = finished
-        .recv_timeout(Duration::from_secs(30))
-        .expect("still running after 30 s: does a background process hold its output open?")
-        .unwrap();
+    let output = finish(command);
     if !output.status.success() {
         panic!(
             "{command:?} failed:\n{}{}",
@@ -61,6 +47,25 @@ fn run(command: &mut Command) -> Output {
         );
     }
     output
+}
+
+/// Runs `command` to the end, however it exits, failing the test if that
+/// takes more than 30 s. Its output is read through pipes until they close,
+/// like mrc-check does: a script whose background process kept its output
+/// open would never finish here.
+fn finish(command: &mut Command) -> Output {
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || done.send(child.wait_with_output()));
+    finished
+        .recv_timeout(Duration::from_secs(30))
+        .expect("still running after 30 s: does a background process hold its output open?")
+        .unwrap()
 }
 
 /// A cluster started by `scripts/start-cluster.sh`, stopped (with
@@ -113,11 +118,31 @@ impl Cluster {
         command
     }
 
+    /// Runs `cluster-ctl` against this cluster, expecting it to succeed,
+    /// and returns what it printed.
     fn cluster_ctl(&self, args: &[&str]) -> String {
-        let output = run(Command::new(bin_dir().join("cluster-ctl"))
-            .args(["--coordinator", &self.coordinator])
-            .args(args));
+        let output = run(&mut self.cluster_ctl_command(args));
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn cluster_ctl_command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(bin_dir().join("cluster-ctl"));
+        command
+            .args(["--coordinator", &self.coordinator])
+            .args(args);
+        command
+    }
+
+    /// Starts a fresh node with `scripts/start-node.sh`, as mrc-check does,
+    /// and returns the address it printed last.
+    fn start_node(&self, seq: u32) -> String {
+        let base_port = free_ports(1)[0] - seq as u16;
+        let output = run(self
+            .script("start-node.sh")
+            .env("MRC_NODE_SEQ", seq.to_string())
+            .env("MRC_NODE_BASE_PORT", base_port.to_string()));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        stdout.lines().last().unwrap().trim().to_string()
     }
 
     fn pid_files(&self) -> Vec<String> {
@@ -201,15 +226,8 @@ async fn the_scripts_start_a_working_cluster() {
 #[tokio::test]
 async fn start_node_prints_a_fresh_node_and_exits() {
     let cluster = Cluster::start();
-    let base_port = free_ports(1)[0] - 1;
-
-    let output = run(cluster
-        .script("start-node.sh")
-        .env("MRC_NODE_SEQ", "1")
-        .env("MRC_NODE_BASE_PORT", base_port.to_string()));
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let address = stdout.lines().last().unwrap().to_string();
-    assert!(address.starts_with("127.0.0.1:"), "{stdout}");
+    let address = cluster.start_node(1);
+    assert!(address.starts_with("127.0.0.1:"), "{address}");
 
     // The script has exited, but the node keeps running. It's empty, and
     // owns no keys until it is added to the cluster.
@@ -250,4 +268,60 @@ async fn stop_cluster_stops_everything_even_a_paused_router() {
         );
     }
     assert!(std::net::TcpStream::connect(&cluster.coordinator).is_err());
+}
+
+/// Reads back the 2000 keys the test below writes.
+async fn check_every_key(client: &mut Client) {
+    for i in 0..2000 {
+        let key = format!("key:{i}");
+        let reply = client.call(["GET", &key]).await.unwrap();
+        assert_eq!(reply, Frame::Bulk(format!("v{i}").into_bytes()), "{key}");
+    }
+}
+
+/// What mrc-check does: start a node with the script, then add it and later
+/// remove a node with `cluster-ctl`, counting a change as done once the
+/// command exits with 0. No key may be lost or change along the way.
+#[tokio::test]
+async fn cluster_ctl_adds_and_removes_nodes_like_mrc_check_does() {
+    let cluster = Cluster::start();
+    let router = cluster.routers[0].as_str();
+    let mut client = Client::connect(router).await.unwrap();
+    for i in 0..2000 {
+        let key = format!("key:{i}");
+        let reply = client.call(["SET", &key, &format!("v{i}")]).await.unwrap();
+        assert_eq!(reply, Frame::Simple("OK".into()));
+    }
+    let added = cluster.start_node(1);
+    let printed = cluster.cluster_ctl(&["add-node", &added]);
+    assert!(
+        printed.starts_with(&format!("added {added}: ")),
+        "{printed}"
+    );
+    check_every_key(&mut client).await;
+    let status = cluster.cluster_ctl(&["status"]);
+    assert!(status.starts_with("epoch 2,"), "{status}");
+    assert!(status.contains("4 storage nodes, 2000 keys:"), "{status}");
+
+    let removed = cluster.nodes[0].as_str();
+    let printed = cluster.cluster_ctl(&["remove-node", removed]);
+    assert!(
+        printed.starts_with(&format!("removed {removed}: ")),
+        "{printed}"
+    );
+    assert!(printed.contains("it can be shut down now"), "{printed}");
+    check_every_key(&mut client).await;
+    let status = cluster.cluster_ctl(&["status"]);
+    assert!(status.starts_with("epoch 3,"), "{status}");
+    assert!(status.contains("3 storage nodes, 2000 keys:"), "{status}");
+    assert!(!status.contains(removed), "{status}");
+
+    // A change that can't be made exits with 1 and says why on stderr.
+    for args in [["remove-node", removed], ["add-node", added.as_str()]] {
+        let output = finish(&mut cluster.cluster_ctl_command(&args));
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.starts_with("cluster-ctl: "), "{stderr}");
+        assert!(output.stdout.is_empty());
+    }
 }

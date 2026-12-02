@@ -3,7 +3,7 @@
 This is the plan for `cluster-ctl add-node` and `remove-node`. It was
 written before any of it was built, and says which messages are sent, in
 what order, and why no acknowledged write can be lost. add-node and
-remove-node are now built (stages 8 and 9); the details settled while
+remove-node are now built (stages 8 to 10); the details settled while
 building them are listed in
 [Settled while building](#settled-while-building), and the steps below
 name the code that carries them out. The README will take its argument from
@@ -100,7 +100,7 @@ All are RESP commands starting with `CLUSTER`, like the ones that exist now.
 | From → to | Command | Meaning |
 |---|---|---|
 | cluster-ctl → coordinator | `CLUSTER ADDNODE <addr>` / `CLUSTER REMOVENODE <addr>` | Make the change. Replies only once it has finished, with how many keys moved. A second change while one is running gets an error. |
-| cluster-ctl → coordinator | `CLUSTER STATUS` | Exists already. Will also show the progress of a change. |
+| cluster-ctl → coordinator | `CLUSTER STATUS` | Each node's key count, and the progress of a change (see [below](#what-cluster-ctl-status-shows)). |
 | coordinator → every node | `CLUSTER BEGIN <view E+1>` | Start the transition: next = E+1, cursor 0, nothing received. The node must be at epoch E. |
 | coordinator → each source | `CLUSTER MIGRATE <E+1>` | Move all your moving keys for the change to E+1. Replies when done, with how many keys moved (0 if the node has already installed E+1). |
 | source → destination | `CLUSTER IMPORT <source> <below> [<key> <value>]...` | Store these keys, then set `received_below[source] = below`. Keys below the old `received_below[source]` are skipped (see below). Replies OK once stored. |
@@ -200,7 +200,18 @@ each is a decision about the protocol, so they are listed here.
 - With the real binaries and `redis-benchmark` running 100 clients, a node
   was removed (about 72,000 keys moved in 0.6 s) and its process killed at
   once; the benchmark saw no errors, and 200,000 known keys all read back
-  correctly through both routers.
+  correctly through both routers. Repeated through the scripts and
+  `cluster-ctl` (stage 10): add-node moved 75,715 keys in 0.25 s and
+  remove-node 67,752 in 0.11 s, both under the same load, with the same
+  result.
+- `tests/migration.rs` also polls `CLUSTER STATUS` while a node leaves over
+  slow links, and checks that it shows the change part way through, that
+  only the leaving node is sending, and that its count never goes back. With
+  the progress frozen at zero, it fails.
+- `tests/scripts.rs` does what mrc-check does: starts a node with
+  `start-node.sh`, runs `cluster-ctl add-node` and then `remove-node`, and
+  checks the exit codes (1 for a change that can't be made) and that every
+  key is still there.
 
 ## remove-node, step by step
 
@@ -340,12 +351,23 @@ it is just a stale router.
   a node is added) will measure both, and will show whether the batch size
   or the router's pauses need tuning.
 
-## What `cluster-ctl status` will show
+## What `cluster-ctl status` shows
 
-The coordinator asks each source for its cursor. Because the cursor moves
-around the ring, the share of a source's moving range that lies below it
-gives a percentage. For example: `adding 127.0.0.1:7411: 37% (1234 keys
-moved)`.
+The coordinator asks every node for `CLUSTER INFO`. A node that is sending
+keys adds three numbers to its key count: how many keys its destinations
+have confirmed so far, and how much of its moving stretches lies below its
+cursor out of how much there is in all. Keys sit at hash positions, so they
+are spread evenly around the ring, and that share is a fair estimate of how
+far through the node is. The coordinator adds the sources up:
+
+```
+  127.0.0.1:7401    9352 keys  (3.1%)  sending: 58300 keys so far, 86% done
+removing 127.0.0.1:7401: moving keys, about 86% done (58300 keys moved)
+```
+
+The share is counted in units of 2^16 positions, so that a stretch as big
+as the whole ring (2^64 positions) fits, and several nodes' shares add up
+without overflowing.
 
 ## Other designs considered
 
@@ -388,6 +410,6 @@ wrong, so these are the assumptions the argument rests on:
   afterwards.
 - **Stage 9 (done):** remove-node, including waiting for every reply
   before reporting done.
-- **Stage 10:** `cluster-ctl add-node` / `remove-node`, and progress in
-  `status`.
+- **Stage 10 (done):** `cluster-ctl add-node` / `remove-node`, and progress
+  in `status`.
 - **Stage 11:** pass mrc-check.

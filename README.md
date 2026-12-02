@@ -7,7 +7,7 @@ coordinator holds the authoritative ring. Each is a separate process, and
 they talk over TCP.
 
 Work in progress. Nodes can be added and removed while the cluster is
-serving (see below); `cluster-ctl add-node` / `remove-node` come next.
+serving, with `cluster-ctl` (see below).
 How keys move without losing writes is in
 [docs/migration.md](docs/migration.md).
 
@@ -33,20 +33,29 @@ scripts/stop-cluster.sh
 ```
 
 `scripts/start-node.sh` starts one more empty storage node and prints its
-address. This is what mrc-check's `--start-node` runs. To add it to the
-cluster (until `cluster-ctl add-node` exists), ask the coordinator directly;
-it answers once the keys have moved, with how many did:
+address. This is what mrc-check's `--start-node` runs. `cluster-ctl
+add-node` adds it to the cluster, and returns once every key that now
+belongs to it has moved there:
 
 ```bash
-redis-cli -p 7400 CLUSTER ADDNODE "$(scripts/start-node.sh | tail -1)"
+target/release/cluster-ctl add-node "$(scripts/start-node.sh | tail -1)"
 ```
 
-Removing a node works the same way. Once it answers, the node serves
+`remove-node` moves every key off a node. Once it returns, the node serves
 nothing and owes no replies, so it can be stopped:
 
 ```bash
-redis-cli -p 7400 CLUSTER REMOVENODE 127.0.0.1:7401
+target/release/cluster-ctl remove-node 127.0.0.1:7401
 kill "$(cat run/node-7401.pid)"
+```
+
+Both exit with 0 when the change is done, and with 1 and a sentence on
+stderr if it can't be made (the node is already in the cluster, isn't in
+it, or another change is running). While keys move, `cluster-ctl status`
+from another terminal shows how far it has got:
+
+```
+removing 127.0.0.1:7401: moving keys, about 86% done (58300 keys moved)
 ```
 
 ## Test it

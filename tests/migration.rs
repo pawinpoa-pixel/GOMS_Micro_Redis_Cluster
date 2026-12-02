@@ -500,11 +500,64 @@ async fn status_shows_the_new_node_and_its_keys() {
     let counts: HashMap<String, u64> = status
         .nodes
         .into_iter()
-        .map(|(node, keys)| (node, keys.unwrap()))
+        .map(|(node, info)| (node, info.unwrap().keys))
         .collect();
     assert_eq!(counts.len(), 3);
     assert_eq!(counts[&fresh], moved as u64);
     assert_eq!(counts.values().sum::<u64>(), 1000);
+}
+
+/// While keys move, `CLUSTER STATUS` shows how far the leaving node has got:
+/// something between nothing and everything, never going backwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_shows_a_change_part_way_through() {
+    // A slow link, so that moving 2000 keys in batches of 5 takes a while.
+    let cluster = start_cluster_with(3, Some(SLOW_LINK)).await;
+    let mut loader = connect(&cluster.routers[0]).await;
+    for i in 0..2000 {
+        call(&mut loader, &["SET", &format!("k{i}"), "v"]).await;
+    }
+    let leaving = cluster.nodes[0].0.clone();
+    let change = tokio::spawn({
+        let (coordinator, leaving) = (cluster.coordinator.clone(), leaving.clone());
+        async move { remove_node(&coordinator, &leaving).await }
+    });
+
+    let mut client = connect(&cluster.coordinator).await;
+    let (mut seen_part_way, mut last_sent) = (0, 0);
+    while !change.is_finished() {
+        let reply = call(&mut client, &["CLUSTER", "STATUS"]).await;
+        let status = micro_redis_cluster::status::Status::from_frame(&reply).unwrap();
+        let sending: Vec<_> = status
+            .nodes
+            .iter()
+            .filter_map(|(node, info)| Some((node, info.as_ref().ok()?.sending?)))
+            .collect();
+        // Only the leaving node sends anything.
+        assert!(
+            sending.iter().all(|(node, _)| **node == leaving),
+            "{sending:?}"
+        );
+        if let [(_, progress)] = sending[..] {
+            assert!(progress.sent >= last_sent, "went backwards: {progress:?}");
+            last_sent = progress.sent;
+            if progress.sent > 0 && progress.done < progress.total {
+                assert!((0.0..100.0).contains(&progress.percent()));
+                let text = status.change.as_deref().unwrap_or_default();
+                assert!(text.contains(&format!("removing {leaving}")), "{text}");
+                seen_part_way += 1;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let Frame::Integer(moved) = change.await.unwrap() else {
+        panic!("remove-node failed");
+    };
+    assert!(last_sent <= moved as u64);
+    assert!(
+        seen_part_way >= 3,
+        "saw the change part way only {seen_part_way} times"
+    );
 }
 
 #[tokio::test]

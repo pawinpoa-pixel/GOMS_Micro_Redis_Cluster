@@ -19,7 +19,7 @@ use crate::frame::Frame;
 use crate::internal::Internal;
 use crate::migration::{self, Cursor, Import, Move};
 use crate::ring::key_position;
-use crate::status::NodeInfo;
+use crate::status::{NodeInfo, Sending};
 use crate::view::View;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -99,6 +99,8 @@ struct Transition {
     in_flight: Option<Arc<Batch>>,
     /// Whether a `MIGRATE` is running now (only one may).
     migrating: bool,
+    /// How many keys it has handed over (confirmed by their new owners).
+    sent_keys: u64,
 
     // As a destination:
     /// `received_below[S]` in the design, for each source S that gives this
@@ -268,6 +270,31 @@ impl State {
 }
 
 impl Transition {
+    /// How far this node has got in handing keys over, if it has any to
+    /// hand over (see `Sending`).
+    fn sending(&self) -> Option<Sending> {
+        if self.outgoing.is_empty() {
+            return None;
+        }
+        // Spans are counted in u128: a stretch can be the whole ring, 2^64
+        // positions, one more than a u64 holds.
+        let (mut done, mut total) = (0u128, 0u128);
+        for stretch in &self.outgoing {
+            let span = u128::from(stretch.last - stretch.first) + 1;
+            total += span;
+            done += match self.sent_below {
+                Cursor::End => span,
+                Cursor::Below(cursor) if cursor > stretch.last => span,
+                Cursor::Below(cursor) => u128::from(cursor.saturating_sub(stretch.first)),
+            };
+        }
+        Some(Sending {
+            sent: self.sent_keys,
+            done: (done >> 16) as u64,
+            total: (total >> 16) as u64,
+        })
+    }
+
     /// What this node still has to do before it can install `next`, if anything.
     fn unfinished(&self) -> Option<String> {
         if !self.outgoing.is_empty() && (self.sent_below != Cursor::End || self.in_flight.is_some())
@@ -384,6 +411,7 @@ impl Node {
         let state = self.lock();
         NodeInfo {
             keys: state.db.key_count() as u64,
+            sending: state.transition.as_ref().and_then(Transition::sending),
         }
     }
 
@@ -478,6 +506,7 @@ impl Node {
             sent_below: Cursor::START,
             in_flight: None,
             migrating: false,
+            sent_keys: 0,
             received_below,
         });
         Ok(())
@@ -538,7 +567,8 @@ impl Node {
 
     /// `CLUSTER MIGRATE <epoch>`, on a source: hands every key it is losing
     /// in the change to `epoch` to its new owner, a batch at a time, and
-    /// returns how many keys it sent. Only one runs at a time.
+    /// returns how many keys it has sent in this change (counting any
+    /// earlier, interrupted `MIGRATE`). Only one runs at a time.
     ///
     /// If it fails part way, nothing is lost: the batch being sent stays in
     /// `in_flight`, and running `MIGRATE` again carries on from there. If
@@ -589,14 +619,15 @@ impl Node {
 
     async fn send_moving_keys(&self) -> Result<u64, String> {
         let mut links: HashMap<String, Client> = HashMap::new();
-        let mut sent = 0;
         loop {
             let batch = {
                 let mut state = self.lock();
                 let transition = state.transition.as_mut().expect("migrating");
                 match &transition.in_flight {
                     Some(batch) => batch.clone(),
-                    None if transition.sent_below == Cursor::End => return Ok(sent),
+                    None if transition.sent_below == Cursor::End => {
+                        return Ok(transition.sent_keys);
+                    }
                     None => {
                         let batch = Arc::new(state.take_batch(self.batch));
                         let transition = state.transition.as_mut().expect("migrating");
@@ -632,10 +663,10 @@ impl Node {
                 result?;
             }
 
-            sent += batch.len() as u64;
             let mut state = self.lock();
             let transition = state.transition.as_mut().expect("migrating");
             transition.in_flight = None;
+            transition.sent_keys += batch.len() as u64;
         }
     }
 }
@@ -812,7 +843,11 @@ mod tests {
         assert_eq!(run(Internal::SetView(view(1, &[ME]))).await, ok());
         assert_eq!(run(Internal::View).await, view(1, &[ME]).to_frame());
         node.run(set("k", "v"));
-        assert_eq!(run(Internal::Info).await, NodeInfo { keys: 1 }.to_frame());
+        let info = NodeInfo {
+            keys: 1,
+            sending: None,
+        };
+        assert_eq!(run(Internal::Info).await, info.to_frame());
         for wrong in [
             Internal::Status,
             Internal::AddNode(OTHER.into()),
@@ -925,6 +960,33 @@ mod tests {
         // Views still say epoch 1.
         assert_eq!(me.view().epoch, 1);
         assert_eq!(new.view().epoch, 1);
+    }
+
+    #[test]
+    fn progress_goes_from_nothing_to_everything() {
+        let (me, new, _) = adding_new(300);
+        let progress = |node: &Node| node.info().sending;
+        let start = progress(&me).expect("ME is giving keys away");
+        assert_eq!((start.sent, start.done), (0, 0));
+        assert!(start.total > 0);
+        assert_eq!(progress(&new), None, "NEW gives nothing away");
+
+        let mut last = start;
+        loop {
+            let below = hand_over_one_batch(&me, &new, 20);
+            // (Sending is only counted once confirmed; do it as MIGRATE would.)
+            let taken = new.info().keys - last.sent;
+            me.lock().transition.as_mut().unwrap().sent_keys += taken;
+            let now = progress(&me).unwrap();
+            assert!(now.done >= last.done && now.sent >= last.sent);
+            last = now;
+            if below == Cursor::End {
+                break;
+            }
+        }
+        assert_eq!(last.done, last.total);
+        assert_eq!(last.percent(), 100.0);
+        assert_eq!(last.sent, new.info().keys);
     }
 
     /// The table in the design, checked after every batch: exactly one of

@@ -321,14 +321,14 @@ impl Coordinator {
             .map(|node| {
                 let node = node.to_string();
                 tokio::spawn(async move {
-                    let keys = key_count(&node).await;
+                    let keys = node_info(&node).await;
                     (node, keys)
                 })
             })
             .collect();
         let mut nodes = Vec::new();
         for ask in asks {
-            nodes.push(ask.await.expect("key_count doesn't panic"));
+            nodes.push(ask.await.expect("node_info doesn't panic"));
         }
         Status {
             epoch: view.epoch,
@@ -398,8 +398,9 @@ async fn tell_all<'a>(
     Ok(replies)
 }
 
-/// How many keys `node` holds, or why we couldn't find out.
-async fn key_count(node: &str) -> Result<u64, String> {
+/// What `node` says about itself (how many keys it holds, and how far it
+/// has got in handing keys over), or why we couldn't find out.
+async fn node_info(node: &str) -> Result<NodeInfo, String> {
     let mut client = Client::connect(node)
         .await
         .map_err(|e| format!("cannot reach it: {e}"))?;
@@ -407,7 +408,7 @@ async fn key_count(node: &str) -> Result<u64, String> {
         .call_within(REPLY_PATIENCE, Internal::Info.to_words())
         .await
         .map_err(|e| e.to_string())?;
-    NodeInfo::from_frame(&reply).map(|info| info.keys)
+    NodeInfo::from_frame(&reply)
 }
 
 /// Tells `node` about `view`.
@@ -569,7 +570,11 @@ mod tests {
         assert_eq!(status.epoch, 1);
         assert_eq!(status.vnodes, 30);
         assert_eq!(status.change, None);
-        let counts: std::collections::HashMap<_, _> = status.nodes.into_iter().collect();
+        let counts: std::collections::HashMap<_, _> = status
+            .nodes
+            .into_iter()
+            .map(|(node, info)| (node, info.map(|info| info.keys)))
+            .collect();
         assert_eq!(counts[&a], Ok(3));
         assert_eq!(counts[&b], Ok(0));
         assert!(counts[&gone].is_err(), "{:?}", counts[&gone]);
