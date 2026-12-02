@@ -20,3 +20,6 @@ target/
 .DS_Store
 # Logs and pid files of a running cluster (scripts/start-cluster.sh)
 /run/
+
+# Histories that mrc-check saves in the folder it runs from
+mrc-history-*.jsonl

@@ -212,6 +212,16 @@ each is a decision about the protocol, so they are listed here.
   `start-node.sh`, runs `cluster-ctl add-node` and then `remove-node`, and
   checks the exit codes (1 for a change that can't be made) and that every
   key is still there.
+- The course's own checker, mrc-check, passes: its default schedule, and
+  `--strict` runs with no rate limit (about 55,000 requests a second) that
+  repeat pause-a-router, add, remove and stop-the-node for a minute. The
+  hardest kept a router paused through three adds and three removes, so it
+  woke six epochs behind with three of its nodes gone; with 200,000 more
+  keys loaded, each of the 48 changes moved tens of thousands of keys. No
+  request failed, and no violation was found. `tests/scripts.rs` runs
+  mrc-check when `MRC_CHECK` points at it; with a planted bug (a
+  destination that drops one key of every `IMPORT`) it fails with lost
+  writes.
 
 ## remove-node, step by step
 
@@ -412,4 +422,5 @@ wrong, so these are the assumptions the argument rests on:
   before reporting done.
 - **Stage 10 (done):** `cluster-ctl add-node` / `remove-node`, and progress
   in `status`.
-- **Stage 11:** pass mrc-check.
+- **Stage 11 (done):** pass mrc-check, plus `scripts/stop-node.sh` for its
+  `--stop-node`.

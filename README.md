@@ -42,11 +42,12 @@ target/release/cluster-ctl add-node "$(scripts/start-node.sh | tail -1)"
 ```
 
 `remove-node` moves every key off a node. Once it returns, the node serves
-nothing and owes no replies, so it can be stopped:
+nothing and owes no replies, so it can be stopped (`scripts/stop-node.sh`
+is what mrc-check's `--stop-node` runs):
 
 ```bash
 target/release/cluster-ctl remove-node 127.0.0.1:7401
-kill "$(cat run/node-7401.pid)"
+scripts/stop-node.sh 127.0.0.1:7401
 ```
 
 Both exit with 0 when the change is done, and with 1 and a sentence on
@@ -58,6 +59,50 @@ from another terminal shows how far it has got:
 removing 127.0.0.1:7401: moving keys, about 86% done (58300 keys moved)
 ```
 
+## Check it with mrc-check
+
+mrc-check is the course's black-box checker, in the course tools repository
+(`goms-2026-t1-tools`). Build it there once:
+
+```bash
+cd /path/to/goms-2026-t1-tools
+cargo build --release -p mrc-check
+```
+
+Then, from this repository, with the cluster started by
+`scripts/start-cluster.sh` (replace the path with yours):
+
+```bash
+/path/to/goms-2026-t1-tools/target/release/mrc-check run \
+  --router 127.0.0.1:6379 --router 127.0.0.1:6380 \
+  --node 127.0.0.1:7401 --node 127.0.0.1:7402 --node 127.0.0.1:7403 \
+  --start-node ./scripts/start-node.sh \
+  --stop-node ./scripts/stop-node.sh \
+  --ctl './target/release/cluster-ctl --coordinator 127.0.0.1:7400' \
+  --router-pid @run/router-6380.pid
+```
+
+This runs mrc-check's default schedule for 60 s: pause router 6380, add a
+node while it's paused, resume it, then remove the oldest node and stop it.
+It ends with `PASS` and exit status 0. Run `scripts/stop-cluster.sh` and
+`scripts/start-cluster.sh` between runs, since the nodes it removed are
+gone.
+
+For the demo, add `--schedule "" --duration 10m` so that mrc-check only
+sends traffic, and make the changes by hand in another terminal:
+
+```bash
+target/release/cluster-ctl add-node "$(scripts/start-node.sh | tail -1)"
+target/release/cluster-ctl remove-node 127.0.0.1:7401 && scripts/stop-node.sh 127.0.0.1:7401
+```
+
+Harder runs that have passed too: `--strict` (stale reads also fail the
+run), `--rate 0 --clients 32` (about 55,000 requests a second), and
+`--repeat` with schedules that add and remove up to three nodes each while
+a router is paused, `--router-pid` given for both routers. The longest
+made 48 membership changes in 48 s, each moving tens of thousands of keys,
+with no failed request.
+
 ## Test it
 
 ```bash
@@ -66,3 +111,11 @@ cargo test
 
 This includes end-to-end tests that run the real binaries through the
 scripts above, on free ports.
+
+One more end-to-end test runs mrc-check itself. It lives outside this
+repository, so that test only runs when you point it at the binary:
+
+```bash
+MRC_CHECK=/path/to/goms-2026-t1-tools/target/release/mrc-check \
+  cargo test --release --test scripts -- --ignored
+```

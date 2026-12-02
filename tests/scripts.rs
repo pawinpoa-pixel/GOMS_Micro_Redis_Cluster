@@ -50,10 +50,14 @@ fn run(command: &mut Command) -> Output {
 }
 
 /// Runs `command` to the end, however it exits, failing the test if that
-/// takes more than 30 s. Its output is read through pipes until they close,
-/// like mrc-check does: a script whose background process kept its output
-/// open would never finish here.
+/// takes more than 30 s. Its output is read through pipes until they close:
+/// a script whose background process kept its output open would never
+/// finish here.
 fn finish(command: &mut Command) -> Output {
+    finish_within(Duration::from_secs(30), command)
+}
+
+fn finish_within(limit: Duration, command: &mut Command) -> Output {
     let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -63,8 +67,10 @@ fn finish(command: &mut Command) -> Output {
     let (done, finished) = mpsc::channel();
     std::thread::spawn(move || done.send(child.wait_with_output()));
     finished
-        .recv_timeout(Duration::from_secs(30))
-        .expect("still running after 30 s: does a background process hold its output open?")
+        .recv_timeout(limit)
+        .unwrap_or_else(|_| {
+            panic!("still running after {limit:?}: does a background process hold its output open?")
+        })
         .unwrap()
 }
 
@@ -324,4 +330,81 @@ async fn cluster_ctl_adds_and_removes_nodes_like_mrc_check_does() {
         assert!(stderr.starts_with("cluster-ctl: "), "{stderr}");
         assert!(output.stdout.is_empty());
     }
+}
+
+/// The course's own checker, mrc-check, run against a cluster started by the
+/// scripts, the way the README says to. It lives outside this repository, so
+/// this test only runs when asked:
+///
+/// ```text
+/// MRC_CHECK=/path/to/mrc-check cargo test --release --test scripts -- --ignored
+/// ```
+///
+/// A shorter version of mrc-check's default schedule, repeated: pause a
+/// router, add a node while it's paused, resume it, remove the oldest node
+/// and stop it. With `--strict`, stale reads fail the run too.
+#[test]
+#[ignore = "needs mrc-check: set MRC_CHECK to its path and pass --ignored"]
+fn mrc_check_passes() {
+    let mrc_check = std::env::var("MRC_CHECK")
+        .expect("set MRC_CHECK to the mrc-check binary (from the course tools repository)");
+    let cluster = Cluster::start();
+    // mrc-check runs these with `sh -c`, and our paths may contain spaces.
+    let quoted = |path: PathBuf| format!("'{}'", path.display());
+    let router_port = cluster.routers[1].rsplit(':').next().unwrap();
+
+    let mut command = Command::new(mrc_check);
+    command
+        .args([
+            "run",
+            "--strict",
+            "--quiet",
+            "--duration",
+            "15s",
+            "--repeat",
+        ])
+        .args([
+            "--schedule",
+            "sleep:1,stop,add,sleep:1,cont,sleep:1,remove,sleep:1",
+        ])
+        .args(["--start-node", &quoted(script("start-node.sh"))])
+        .args(["--stop-node", &quoted(script("stop-node.sh"))])
+        .args([
+            "--ctl",
+            &format!(
+                "{} --coordinator {}",
+                quoted(bin_dir().join("cluster-ctl")),
+                cluster.coordinator
+            ),
+        ])
+        .arg("--router-pid")
+        .arg(format!(
+            "@{}",
+            cluster
+                .run_dir
+                .join(format!("router-{router_port}.pid"))
+                .display()
+        ))
+        .arg("--history")
+        .arg(cluster.run_dir.join("history.jsonl"))
+        // For the scripts mrc-check runs: our binaries, our run folder, and
+        // node ports that are free.
+        .env("MRC_BIN_DIR", bin_dir())
+        .env("MRC_RUN_DIR", &cluster.run_dir)
+        .env("MRC_NODE_BASE_PORT", (free_ports(1)[0] - 1).to_string());
+    for router in &cluster.routers {
+        command.args(["--router", router]);
+    }
+    for node in &cluster.nodes {
+        command.args(["--node", node]);
+    }
+
+    let output = finish_within(Duration::from_secs(120), &mut command);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.lines().last() == Some("PASS"),
+        "mrc-check did not pass:\n{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains(" 0 error replies, 0 no reply"), "{stdout}");
 }
