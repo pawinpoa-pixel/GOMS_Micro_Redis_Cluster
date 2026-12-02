@@ -165,11 +165,16 @@ fn parse_push(side: Side, name: &str, args: &[Vec<u8>]) -> Result<Command, Comma
     }
 }
 
-/// Reads an argument like `"3"` or `"-1"` as a number.
+/// Reads an argument like `"3"` or `"-1"` as a number, as strictly as Redis
+/// does: `0`, or digits not starting with 0, maybe after a `-`. So `+1`,
+/// `01` and `-0` are refused, though Rust's own parsing would take them.
 fn integer(word: &[u8]) -> Result<i64, CommandError> {
-    std::str::from_utf8(word)
-        .ok()
-        .and_then(|text| text.parse().ok())
+    let digits = word.strip_prefix(b"-").unwrap_or(word);
+    let well_formed = word == b"0"
+        || matches!(digits, [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit));
+    well_formed
+        .then(|| std::str::from_utf8(word).ok()?.parse().ok())
+        .flatten()
         .ok_or_else(|| CommandError("ERR value is not an integer or out of range".into()))
 }
 
@@ -343,6 +348,51 @@ mod tests {
         );
         assert_eq!(
             parse(&["LRANGE", "q", "zero", "-1"]),
+            error("ERR value is not an integer or out of range")
+        );
+    }
+
+    /// Numbers are read exactly as Redis 7.4 reads them; each case below was
+    /// checked against a real Redis.
+    #[test]
+    fn reads_numbers_as_strictly_as_redis() {
+        let read = |word: &str| integer(word.as_bytes()).ok();
+        for (word, value) in [
+            ("0", 0),
+            ("7", 7),
+            ("-1", -1),
+            ("100", 100),
+            ("9223372036854775807", i64::MAX),
+            ("-9223372036854775808", i64::MIN),
+        ] {
+            assert_eq!(read(word), Some(value), "{word:?}");
+        }
+        for word in [
+            "+1",
+            "01",
+            "00",
+            "-0",
+            "-01",
+            "0x1",
+            " 1",
+            "1 ",
+            "-",
+            "",
+            "1.0",
+            "1e3",
+            "9223372036854775808",
+            "-9223372036854775809",
+            "99999999999999999999",
+            "١",
+        ] {
+            assert_eq!(read(word), None, "{word:?}");
+        }
+        assert_eq!(
+            parse(&["LRANGE", "q", "+1", "2"]),
+            error("ERR value is not an integer or out of range")
+        );
+        assert_eq!(
+            parse(&["SELECT", "00"]),
             error("ERR value is not an integer or out of range")
         );
     }
