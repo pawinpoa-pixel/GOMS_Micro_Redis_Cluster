@@ -438,3 +438,5 @@ wrong, so these are the assumptions the argument rests on:
 - **Stage 12 (done):** several routers, any of them paused. The router's
   patience fix above; mrc-check passes in strict mode with three routers,
   each paused in turn for 8 s while a node is added and another removed.
+- **Stage 13 (done):** the balance and movement experiments, in
+  [experiments](experiments/README.md).

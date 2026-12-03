@@ -103,6 +103,12 @@ a router is paused, `--router-pid` given for both routers. The longest
 made 48 membership changes in 48 s, each moving tens of thousands of keys,
 with no failed request.
 
+## Experiments
+
+How evenly keys spread across nodes, and how many move when a node joins or
+leaves, measured with the cluster's own ring code and checked against the
+live cluster: [docs/experiments](docs/experiments/README.md).
+
 ## Test it
 
 ```bash
