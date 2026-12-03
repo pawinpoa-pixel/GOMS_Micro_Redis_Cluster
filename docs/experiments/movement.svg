@@ -20,6 +20,9 @@
   .s1 { stroke: var(--s1); } .f1 { fill: var(--s1); }
   .s2 { stroke: var(--s2); } .f2 { fill: var(--s2); }
   .s3 { stroke: var(--s3); } .f3 { fill: var(--s3); }
+  .thin { stroke-width: 1.5; stroke-opacity: 0.55; }
+  .band { fill: var(--muted); fill-opacity: 0.14; }
+  .value { font-size: 12px; }
 </style>
 <rect class="bg" width="640" height="380"/>
 <line class="grid" x1="64" x2="490" y1="328.0" y2="328.0"/>

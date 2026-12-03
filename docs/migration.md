@@ -440,3 +440,5 @@ wrong, so these are the assumptions the argument rests on:
   each paused in turn for 8 s while a node is added and another removed.
 - **Stage 13 (done):** the balance and movement experiments, in
   [experiments](experiments/README.md).
+- **Stage 14 (done):** the latency-during-migration and router-overhead
+  experiments, run by `docs/experiments/live.sh`.

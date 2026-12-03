@@ -32,6 +32,9 @@ STYLE = """<style>
   .s1 { stroke: var(--s1); } .f1 { fill: var(--s1); }
   .s2 { stroke: var(--s2); } .f2 { fill: var(--s2); }
   .s3 { stroke: var(--s3); } .f3 { fill: var(--s3); }
+  .thin { stroke-width: 1.5; stroke-opacity: 0.55; }
+  .band { fill: var(--muted); fill-opacity: 0.14; }
+  .value { font-size: 12px; }
 </style>"""
 
 W, H = 640, 380
@@ -74,10 +77,14 @@ class Chart:
         self.parts.append(f'<text class="axis-label" x="{LEFT - 8}" y="{TOP - 18}" text-anchor="start">{y_label}</text>')
 
     def legend(self, entries):
-        """entries: (css class suffix or 'ref', text). One row above the plot."""
+        """entries: (css class suffix, 'ref' or 'note', text). One row above the plot."""
         x = LEFT
         for kind, text in entries:
             y = 18
+            if kind == "note":
+                self.parts.append(f'<text class="tick" x="{x}" y="{y + 4}">{text}</text>')
+                x += 6.6 * len(text) + 20
+                continue
             if kind == "ref":
                 self.parts.append(f'<line class="ref" x1="{x}" x2="{x + 18}" y1="{y}" y2="{y}"/>')
             else:
@@ -103,6 +110,25 @@ class Chart:
             self.parts.append(
                 f'<text class="tick" x="{self.x(a) + 10:.1f}" y="{self.y(b) + 4 + label_dy:.1f}">{label}</text>'
             )
+
+    def line(self, n, points, label, extra="", label_dy=0):
+        """A series without dots, for dense data (one point per time slice)."""
+        path = " ".join(f"{'M' if i == 0 else 'L'}{self.x(a):.1f},{self.y(b):.1f}" for i, (a, b) in enumerate(points))
+        self.parts.append(f'<path class="line s{n} {extra}" d="{path}"/>')
+        a, b = points[-1]
+        self.parts.append(
+            f'<text class="label" x="{self.x(a) + 10:.1f}" y="{self.y(b) + 4 + label_dy:.1f}">{label}</text>'
+        )
+
+    def band(self, x0, x1, label):
+        """A shaded stretch of the x axis, labelled at the top."""
+        top, bottom = TOP, H - BOTTOM
+        self.parts.append(
+            f'<rect class="band" x="{self.x(x0):.1f}" y="{top}" width="{self.x(x1) - self.x(x0):.1f}" height="{bottom - top}"/>'
+        )
+        self.parts.append(
+            f'<text class="tick" x="{(self.x(x0) + self.x(x1)) / 2:.1f}" y="{top + 14}" text-anchor="middle">{label}</text>'
+        )
 
     def save(self, name):
         svg = (
@@ -154,6 +180,73 @@ def movement():
     chart.save("movement.svg")
 
 
+def latency():
+    rows = read("latency-timeline.csv")
+    start, end = 1700, 2400
+    rows = [r for r in rows if start <= int(r["ms"]) < end]
+    chart = Chart("Latency through a router, 10 ms at a time, while a node is added", (start, end), (0, 800))
+    chart.axes(
+        [(ms, f"{ms / 1000:.1f} s") for ms in range(start, end + 1, 100)],
+        [(v, f"{v} µs") for v in (0, 200, 400, 600, 800)],
+        "time since the clients started (one of the five runs)",
+        "latency in each 10 ms slice",
+    )
+    during = [int(r["ms"]) for r in rows if r["phase"] == "during"]
+    chart.band(min(during), max(during) + 10, "adding a node")
+    chart.legend([("2", "moving keys"), ("1", "staying keys"), ("note", "thick: p99, thin: p50")])
+    pick = lambda key: [(int(r["ms"]) + 5, int(r[key])) for r in rows]
+    chart.line(1, pick("staying_p99_us"), "staying p99", label_dy=-6)
+    chart.line(2, pick("moving_p99_us"), "moving p99", label_dy=9)
+    chart.line(1, pick("staying_p50_us"), "staying p50", "thin", label_dy=8)
+    chart.line(2, pick("moving_p50_us"), "moving p50", "thin", label_dy=-4)
+    chart.save("latency.svg")
+
+
+def overhead():
+    rows = read("overhead.csv")
+
+    def median_rps(setup, pipeline):
+        """Median over every run of both commands (SET and GET differ by under 1%)."""
+        values = sorted(float(r["rps"]) for r in rows if r["setup"] == setup and r["pipeline"] == pipeline)
+        return values[len(values) // 2]
+
+    setups = [("direct", "1", "storage node, directly"), ("router", "2", "through a router"),
+              ("router-3-nodes", "3", "router, 3 storage nodes")]
+    groups = [("1", "one command at a time"), ("16", "16 commands pipelined")]
+    chart = Chart("Throughput straight to a storage node and through a router", (0, 400_000), (0, 1))
+    left, right = LEFT + 110, W - RIGHT + 60
+    chart.x = lambda v: left + v / 400_000 * (right - left)
+    for v in range(0, 400_001, 100_000):
+        x = chart.x(v)
+        chart.parts.append(f'<line class="grid" x1="{x:.1f}" x2="{x:.1f}" y1="{TOP}" y2="{H - BOTTOM}"/>')
+        chart.parts.append(f'<text class="tick" x="{x:.1f}" y="{H - BOTTOM + 18}" text-anchor="middle">{v // 1000}k</text>')
+    chart.parts.append(
+        f'<text class="axis-label" x="{(left + right) / 2}" y="{H - 12}" text-anchor="middle">'
+        "requests per second (median of 5 runs of redis-benchmark, SET and GET, 50 clients)</text>"
+    )
+    chart.parts.append(f'<line class="axis" x1="{left}" x2="{left}" y1="{TOP}" y2="{H - BOTTOM}"/>')
+    chart.legend([(n, text) for _, n, text in setups])
+    bar, gap, y = 28, 2, TOP + 10
+    for pipeline, title in groups:
+        chart.parts.append(f'<text class="label" x="{left - 10}" y="{y + 1.5 * bar + 4}" text-anchor="end">{title}</text>')
+        for setup, n, _ in setups:
+            rps = median_rps(setup, pipeline)
+            width = chart.x(rps) - left
+            # Square at the axis, rounded at the data end.
+            chart.parts.append(
+                f'<path class="f{n}" d="M{left},{y} h{width - 4:.1f} a4,4 0 0 1 4,4 v{bar - 8} '
+                f'a4,4 0 0 1 -4,4 h{-(width - 4):.1f} z"/>'
+            )
+            chart.parts.append(
+                f'<text class="value" x="{left + width + 6:.1f}" y="{y + bar / 2 + 4}">{rps / 1000:.0f}k</text>'
+            )
+            y += bar + gap
+        y += 50
+    chart.save("overhead.svg")
+
+
 if __name__ == "__main__":
     balance()
     movement()
+    latency()
+    overhead()

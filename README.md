@@ -105,9 +105,9 @@ with no failed request.
 
 ## Experiments
 
-How evenly keys spread across nodes, and how many move when a node joins or
-leaves, measured with the cluster's own ring code and checked against the
-live cluster: [docs/experiments](docs/experiments/README.md).
+How evenly keys spread across nodes, how many move when a node joins or
+leaves, how latency behaves while keys move, and what a router costs:
+[docs/experiments](docs/experiments/README.md).
 
 ## Test it
 
