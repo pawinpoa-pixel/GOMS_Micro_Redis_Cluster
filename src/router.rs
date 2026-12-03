@@ -36,7 +36,7 @@ use crate::view::View;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 
 /// How long the router keeps retrying one command before giving up.
@@ -194,8 +194,14 @@ impl Session {
 
     /// Sends `request`, a command on `key`, to the key's owner, catching up
     /// and retrying for as long as nodes refuse it.
+    ///
+    /// Patience is counted in the time we choose to wait between refusals
+    /// that taught us nothing, not by the clock: a router that was paused
+    /// (SIGSTOP) while it held a command, or a slow node, uses up clock time
+    /// without being refused at all. And a refusal that shows us a newer view
+    /// is progress, so it starts the count again.
     async fn route(&mut self, key: &[u8], request: &Frame) -> Frame {
-        let deadline = Instant::now() + self.routes.patience;
+        let mut waited = Duration::ZERO;
         let mut pause = FIRST_PAUSE;
         let mut first_retry = true;
 
@@ -241,21 +247,27 @@ impl Session {
                 }
             };
 
-            if Instant::now() >= deadline {
-                let Frame::Error(last) = refused else {
-                    unreachable!("we only retry after an error")
-                };
-                return Frame::Error(format!(
-                    "TRYAGAIN gave up after {:?} of refusals (last: {last})",
-                    self.routes.patience
-                ));
-            }
-            // Retry at once if we just learned a newer view; otherwise pause,
-            // so a node that is behind, a key that is still on its way, or two
-            // nodes that disagree for a moment, aren't hammered.
+            // Retry at once if we just learned a newer view, and start counting
+            // again. Otherwise pause, so a node that is behind, a key that is
+            // still on its way, or two nodes that disagree for a moment, aren't
+            // hammered. Views only move forward and each change ends, so
+            // learning can't go on for ever.
             let learned = self.routes.current().epoch > view.epoch;
-            if !(learned || first_retry) {
+            if learned {
+                waited = Duration::ZERO;
+                pause = FIRST_PAUSE;
+            } else if !first_retry {
+                if waited >= self.routes.patience {
+                    let Frame::Error(last) = refused else {
+                        unreachable!("we only retry after an error")
+                    };
+                    return Frame::Error(format!(
+                        "TRYAGAIN gave up after {:?} of refusals (last: {last})",
+                        self.routes.patience
+                    ));
+                }
                 tokio::time::sleep(pause).await;
+                waited += pause;
                 pause = (pause * 2).min(LONGEST_PAUSE);
             }
             first_retry = false;
@@ -403,6 +415,7 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::time::Instant;
 
     const VNODES: u32 = 50;
 
@@ -776,6 +789,69 @@ mod tests {
         assert_eq!(call(&mut client, &["SET", &key, "v"]).await, ok());
         assert!(started.elapsed() >= Duration::from_millis(100));
         late.await.unwrap();
+    }
+
+    /// Starts a proxy to `target` that holds back everything coming back by
+    /// `delay`; returns its address.
+    async fn start_slow_link(target: String, delay: Duration) -> String {
+        let (listener, address) = free_listener().await;
+        tokio::spawn(async move {
+            loop {
+                let (client, _) = listener.accept().await.unwrap();
+                let target = target.clone();
+                tokio::spawn(async move {
+                    let node = TcpStream::connect(&target).await.unwrap();
+                    let (mut client_read, mut client_write) = client.into_split();
+                    let (mut node_read, mut node_write) = node.into_split();
+                    tokio::spawn(async move {
+                        tokio::io::copy(&mut client_read, &mut node_write).await
+                    });
+                    let mut buffer = vec![0u8; 64 * 1024];
+                    loop {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let n = match node_read.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        tokio::time::sleep(delay).await;
+                        if client_write.write_all(&buffer[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        address
+    }
+
+    /// A router that was paused (SIGSTOP) holding a command wakes up with an
+    /// old view, and the first refusal comes after more than its patience
+    /// has gone by. That time was not spent being refused, so it still
+    /// catches up and retries. Here a slow link in front of a removed node
+    /// makes that refusal late, as a pause would.
+    #[tokio::test]
+    async fn a_late_refusal_still_gets_a_retry() {
+        let (real_listener, real) = free_listener().await;
+        let patience = Duration::from_millis(300);
+        let slow = start_slow_link(real, patience * 2).await;
+        let (mut addresses, mut nodes) = start_nodes(2).await;
+        let leaving = Node::new(&slow);
+        tokio::spawn(server::run(real_listener, leaving.clone()));
+        let old = view_of(1, &[addresses.clone(), vec![slow.clone()]].concat());
+        let new = view_of(2, &addresses);
+        nodes.push(leaving);
+        addresses.push(slow.clone());
+        for node in &nodes {
+            node.set_view(new.clone()).unwrap();
+        }
+        let coordinator = FakeCoordinator::start(new.clone()).await;
+        let routes = Routes::with_patience(old.clone(), &coordinator.address, patience);
+        let router = start_router(routes.clone()).await;
+
+        let key = key_owned_by(&old, &slow);
+        let mut client = connect(&router).await;
+        assert_eq!(call(&mut client, &["SET", &key, "v"]).await, ok());
+        assert_eq!(routes.current().epoch, 2);
     }
 
     /// Many clients refused at the same moment: they all catch up, and none

@@ -334,7 +334,8 @@ serves `p < received_below[S] ≤ sent_below`, which never overlap.
   This is what keeps the stall short. Without it, a router at epoch E would
   keep going back to S until the whole migration ended.
 - **`TRYAGAIN`:** pause (1 ms, doubling up to 50 ms) and start again from
-  the router's own view. As now, the router gives up only after 5 s.
+  the router's own view. The router gives up only after 5 s of such pauses
+  (see below for why that is not measured by the clock).
 - **Lost connection after an `ASK`:** never resend. D isn't in ring E (for
   add-node), so the "the node has left the ring" rule would wrongly call a
   resend safe. With no crashes this shouldn't happen anyway.
@@ -350,6 +351,16 @@ everything. That holds even if it caught up from a node that installed E+1
 before the others did. A router paused with `SIGSTOP` keeps the replies that
 reached it before the pause (the kernel holds them), and after it resumes
 it is just a stale router.
+
+**Patience is not clock time** (stage 12). The router's 5 s of patience
+counts only the pauses it chooses to make between refusals that taught it
+nothing, and learning a newer view starts the count again. At first it
+was a deadline set when a command arrived. A router paused for longer than
+5 s while holding a command then woke up, got its first refusal (its view
+was now old), found the deadline passed, and sent the client an error
+without even catching up once. mrc-check never hit this, because it pauses
+a router just before a change and the window is tiny; a unit test with a
+slow link in front of a removed node showed it.
 
 ## How long things stall
 
@@ -424,3 +435,6 @@ wrong, so these are the assumptions the argument rests on:
   in `status`.
 - **Stage 11 (done):** pass mrc-check, plus `scripts/stop-node.sh` for its
   `--stop-node`.
+- **Stage 12 (done):** several routers, any of them paused. The router's
+  patience fix above; mrc-check passes in strict mode with three routers,
+  each paused in turn for 8 s while a node is added and another removed.
