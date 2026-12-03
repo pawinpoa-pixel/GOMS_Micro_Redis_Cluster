@@ -11,6 +11,7 @@
 //! hands a view to routers after every storage node in it has installed it.
 //! So a router is never ahead of the nodes it sends commands to.
 
+use crate::activity::{Activity, Kind};
 use crate::client::Client;
 use crate::command::Command;
 use crate::connection::Connection;
@@ -36,6 +37,10 @@ const REPLY_PATIENCE: Duration = Duration::from_secs(2);
 pub struct Coordinator {
     view: Arc<Mutex<View>>,
     change: Arc<Mutex<Change>>,
+    /// The routers that have said they exist, for `cluster-ctl watch`.
+    /// (Routing doesn't need this: routers come to the coordinator.)
+    routers: Arc<Mutex<BTreeSet<String>>>,
+    activity: Arc<Mutex<Activity>>,
 }
 
 /// The membership change underway, if any.
@@ -122,9 +127,21 @@ impl Coordinator {
     }
 
     fn with_view(view: View) -> Coordinator {
+        let mut activity = Activity::default();
+        activity.set("epoch", view.epoch);
+        activity.record(
+            Kind::Change,
+            format_args!(
+                "started at epoch {} with {} storage nodes",
+                view.epoch,
+                view.ring.nodes().count()
+            ),
+        );
         Coordinator {
             view: Arc::new(Mutex::new(view)),
             change: Arc::new(Mutex::new(Change::Idle)),
+            routers: Arc::default(),
+            activity: Arc::new(Mutex::new(activity)),
         }
     }
 
@@ -145,6 +162,26 @@ impl Coordinator {
                     Ok(moved) => Frame::Integer(moved as i64),
                     Err(why) => Frame::Error(why),
                 },
+                Ok(Internal::Activity(since)) => {
+                    self.activity.lock().unwrap().report(since).to_frame()
+                }
+                Ok(Internal::Router(router)) => {
+                    if self.routers.lock().unwrap().insert(router.clone()) {
+                        self.activity
+                            .lock()
+                            .unwrap()
+                            .record(Kind::Change, format_args!("router {router} is up"));
+                    }
+                    Frame::Simple("OK".into())
+                }
+                Ok(Internal::Routers) => Frame::Array(
+                    self.routers
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|router| Frame::Bulk(router.as_bytes().to_vec()))
+                        .collect(),
+                ),
                 Ok(_) => Frame::Error("ERR the coordinator doesn't take that command".into()),
                 Err(e) => e.into_frame(),
             };
@@ -212,7 +249,34 @@ impl Coordinator {
             resuming
         };
 
+        let started = std::time::Instant::now();
+        self.activity.lock().unwrap().record(
+            Kind::Change,
+            format_args!("{what}: epoch {} → {}", view.epoch, next.epoch),
+        );
         let result = self.carry_out(&membership, &view, &next, resuming).await;
+
+        let mut activity = self.activity.lock().unwrap();
+        match &result {
+            Ok(moved) => {
+                let done = match &membership {
+                    Membership::Add(node) => format!("added {node}: {moved} keys moved to it"),
+                    Membership::Remove(node) => {
+                        format!("removed {node}: {moved} keys moved off it")
+                    }
+                };
+                activity.set("epoch", next.epoch);
+                activity.count("changes", 1);
+                activity.record(
+                    Kind::Change,
+                    format_args!("{done} in {:.1?}", started.elapsed()),
+                );
+            }
+            Err(failed) => {
+                activity.record(Kind::Error, format_args!("{what} failed: {}", failed.why))
+            }
+        }
+        drop(activity);
 
         let mut change = self.change.lock().unwrap();
         match result {
@@ -578,6 +642,43 @@ mod tests {
         assert_eq!(counts[&a], Ok(3));
         assert_eq!(counts[&b], Ok(0));
         assert!(counts[&gone].is_err(), "{:?}", counts[&gone]);
+    }
+
+    #[tokio::test]
+    async fn remembers_the_routers_that_announce_themselves() {
+        let coordinator = Coordinator::with_view(View::empty());
+        let command =
+            |words: Vec<Vec<u8>>| Frame::Array(words.into_iter().map(Frame::Bulk).collect());
+        for router in ["r:2", "r:1", "r:2"] {
+            assert_eq!(
+                coordinator
+                    .answer(command(Internal::Router(router.into()).to_words()))
+                    .await,
+                Frame::Simple("OK".into())
+            );
+        }
+        assert_eq!(
+            coordinator
+                .answer(command(Internal::Routers.to_words()))
+                .await,
+            Frame::Array(vec![
+                Frame::Bulk(b"r:1".to_vec()),
+                Frame::Bulk(b"r:2".to_vec())
+            ])
+        );
+        let reply = coordinator
+            .answer(command(Internal::Activity(0).to_words()))
+            .await;
+        let report = crate::activity::Report::from_frame(&reply).unwrap();
+        let texts: Vec<&str> = report.events.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "started at epoch 0 with 0 storage nodes",
+                "router r:2 is up",
+                "router r:1 is up"
+            ]
+        );
     }
 
     #[tokio::test]

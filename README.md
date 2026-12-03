@@ -26,6 +26,7 @@ Each is a separate process, and they talk over TCP.
 Contents: [Run it](#run-it) ·
 [Use it](#use-it) ·
 [Add and remove nodes](#add-and-remove-nodes) ·
+[Watch it live](#watch-it-live) ·
 [Check it with mrc-check](#check-it-with-mrc-check) ·
 [How it works](#how-it-works) ·
 [Experiments](#experiments) ·
@@ -72,6 +73,9 @@ epoch 1, 100 virtual nodes per storage node
   127.0.0.1:7403  0 keys  (0.0%)
 no membership change in progress
 ```
+
+For a live view that keeps updating, run `target/release/cluster-ctl watch`
+in a second terminal (see [Watch it live](#watch-it-live)).
 
 **4. Stop it:**
 
@@ -213,6 +217,74 @@ removing 127.0.0.1:7401: moving keys, about 86% done (58300 keys moved)
 A removed node can't be added back as it is: restart it empty first (it
 remembers the ring it left). `cluster-ctl --coordinator host:port` talks
 to a coordinator that isn't on 127.0.0.1:7400.
+
+## Watch it live
+
+`redis-cli` only shows the reply to each command you type. To see what the
+whole cluster is doing, open a second terminal next to it and run:
+
+```bash
+target/release/cluster-ctl watch
+```
+
+That terminal becomes a live, coloured view, redrawn four times a second,
+until you press Ctrl-C:
+
+- **Storage nodes:** each one's keys and share (the bar compares it with
+  the fullest node), commands per second, how far it has got sending keys
+  in a change, and how many commands it redirects (`MOVED`, `ASK`,
+  `TRYAGAIN`).
+- **Routers:** each one's epoch (yellow if it's behind), clients, commands
+  per second and redirects it is following. A router paused with
+  `kill -STOP` shows as not answering, with for how long.
+- **Change:** the add or remove underway, with a progress bar.
+- **Cluster events:** epochs, changes starting and finishing, nodes sending
+  and receiving keys, routers catching up.
+- **Latest commands:** each command as a storage node runs it, coloured by
+  kind: writes green, reads cyan, redirected yellow, errors red.
+
+Type a command into `redis-cli` and it shows up within a quarter of a
+second, along with the node that ran it. Routers find the dashboard on
+their own: each announces itself to the coordinator when it starts.
+
+Here it is in the middle of adding a node, under `redis-benchmark` load,
+with router 6391 paused (on spare ports, with nodes sending one key per
+batch so the move lasts a few seconds; the command list is cut short):
+
+```text
+ ◆ MICRO-REDIS CLUSTER   epoch 1 · 100 vnodes per node · coordinator 127.0.0.1:7500        23:59:06
+
+STORAGE NODES   4 nodes · 350,280 keys · 45,611 commands/s
+  ● 127.0.0.1:7501  ███████████████░   100,992 keys  28.8%    13,831/s  sending 35%  ↪ 1,237 redirects/s
+  ● 127.0.0.1:7502  ██████████████░░    95,153 keys  27.2%    13,012/s  sending 62%  ↪ 1,273 redirects/s
+  ● 127.0.0.1:7503  ████████████████   109,596 keys  31.3%    15,009/s  sending 65%  ↪ 1,250 redirects/s
+  ◐ 127.0.0.1:7504  ███████░░░░░░░░░    44,539 keys  12.7%     3,760/s  joining
+
+ROUTERS   2 routers · 45,611 commands/s
+  ● 127.0.0.1:6390  epoch 1     10 clients    45,611/s  ASK 3,760/s
+  ⏸ 127.0.0.1:6391  no answer for 1.1 s (paused?)
+
+CHANGE  ⟳ adding 127.0.0.1:7504  ▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░░░ 50%  43,230 keys moved
+
+CLUSTER EVENTS   newest last
+  23:59:05.473  :7501        moving to epoch 2: will send keys to 127.0.0.1:7504
+  23:59:05.473  :7504        moving to epoch 2: will receive keys from 127.0.0.1:7501, 127.0.0.1:7502 and 127.0.0.1:7503
+  23:59:05.474  :7504        receiving keys from 127.0.0.1:7502
+  …
+LATEST COMMANDS   45,611 commands/s on the storage nodes · newest last
+  23:59:06.897  :7503        SET key:000000142572 → ASK 127.0.0.1:7504 (already sent)
+  23:59:06.897  :7503        SET key:000000240646
+  23:59:06.897  :7504        SET key:000000142572
+```
+
+The last lines show the protocol at work: `key:000000142572` has already
+left 7503, so 7503 answers `ASK`, and the router sends the same `SET` to
+7504, where the key now is.
+
+`cluster-ctl watch --once` draws the view a single time and exits, which is
+also what it does when its output isn't a terminal. `NO_COLOR=1` turns the
+colours off. Watching costs the cluster nothing measurable: with it, the
+router-overhead benchmark gave the same numbers as before.
 
 ## Check it with mrc-check
 
@@ -441,7 +513,7 @@ assignment) gains it little.
 cargo test
 ```
 
-This runs 182 tests (about 10 s once built), including end-to-end tests
+This runs 195 tests (about 15 s once built), including end-to-end tests
 that start the real binaries through the scripts above, on free ports.
 
 One more end-to-end test runs mrc-check itself. mrc-check lives outside this
@@ -517,6 +589,7 @@ fail, or by reading the code against the design.
 | `src/node.rs` | a storage node: ownership checks, the transition, `IMPORT`, migrating |
 | `src/router.rs` | routing, `MOVED` / `ASK` / `TRYAGAIN`, catching up |
 | `src/coordinator.rs` | the authoritative view, add-node and remove-node |
+| `src/activity.rs`, `src/watch.rs` | what each process reports, and the `cluster-ctl watch` view |
 | `src/command.rs`, `src/execute.rs`, `src/db.rs` | the Micro-Redis commands |
 | `src/frame.rs`, `src/parser.rs`, `src/connection.rs` | RESP |
 | `src/bin/` | the four programs |

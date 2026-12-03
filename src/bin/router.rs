@@ -53,6 +53,12 @@ async fn run(args: Args) -> std::io::Result<()> {
         view.ring.nodes().count()
     );
 
+    // Tell the coordinator we exist, so `cluster-ctl watch` can show us.
+    // Routing doesn't depend on it, so a failure is only a warning.
+    if let Err(e) = router::announce(&args.coordinator, &args.addr).await {
+        eprintln!("could not announce this router to the coordinator: {e}");
+    }
+
     router::run(listener, router::Routes::new(view, args.coordinator)).await;
     Ok(())
 }

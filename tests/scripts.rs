@@ -343,6 +343,49 @@ async fn cluster_ctl_adds_and_removes_nodes_like_mrc_check_does() {
 /// A shorter version of mrc-check's default schedule, repeated: pause a
 /// router, add a node while it's paused, resume it, remove the oldest node
 /// and stop it. With `--strict`, stale reads fail the run too.
+#[tokio::test]
+async fn cluster_ctl_watch_shows_the_whole_cluster() {
+    let cluster = Cluster::start();
+    let mut client = Client::connect(cluster.routers[0].as_str()).await.unwrap();
+    let reply = client.call(["SET", "name", "Ada"]).await.unwrap();
+    assert_eq!(reply, Frame::Simple("OK".into()));
+
+    // Not a terminal, so it draws once, without colour.
+    let output = run(cluster
+        .cluster_ctl_command(&["watch", "--once"])
+        .env("COLUMNS", "160")
+        .env("LINES", "60"));
+    let screen = String::from_utf8(output.stdout).unwrap();
+    let mut expected = vec![
+        "MICRO-REDIS CLUSTER".to_string(),
+        "epoch 1".to_string(),
+        "3 nodes · 1 key ·".to_string(),
+        "2 routers".to_string(),
+        "SET name".to_string(),
+        "none underway".to_string(),
+    ];
+    for node in &cluster.nodes {
+        expected.push(node.clone());
+    }
+    for router in &cluster.routers {
+        expected.push(format!("router {router} is up"));
+    }
+    for text in expected {
+        assert!(screen.contains(&text), "{text:?} missing from:\n{screen}");
+    }
+    assert!(!screen.contains('\x1b'), "{screen}");
+
+    // With no coordinator, it says so and exits with 1.
+    let output = finish(
+        Command::new(bin_dir().join("cluster-ctl"))
+            .args(["--coordinator", &format!("127.0.0.1:{}", free_ports(1)[0])])
+            .args(["watch", "--once"]),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("cannot reach the coordinator"), "{stderr}");
+}
+
 #[test]
 #[ignore = "needs mrc-check: set MRC_CHECK to its path and pass --ignored"]
 fn mrc_check_passes() {

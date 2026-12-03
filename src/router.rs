@@ -23,19 +23,21 @@
 //! refuses *before* it runs anything (see `node.rs`): a refused command has
 //! had no effect.
 
+use crate::activity::{Activity, Kind, Report};
 use crate::client::Client;
 use crate::command::Command;
 use crate::connection::Connection;
 use crate::execute;
 use crate::frame::Frame;
-use crate::internal::Internal;
+use crate::internal::{self, Internal};
 use crate::net;
 use crate::node::Refusal;
 use crate::server::read_command;
 use crate::view::View;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -57,6 +59,11 @@ pub struct Routes {
     /// first needed. (The lock also means only one client asks at a time.)
     coordinator: tokio::sync::Mutex<Option<Client>>,
     patience: Duration,
+    /// What the router has been doing, for `cluster-ctl watch`. Commands and
+    /// clients are counted outside the lock, since every command adds one.
+    activity: Mutex<Activity>,
+    commands: AtomicU64,
+    clients: AtomicU64,
 }
 
 impl Routes {
@@ -75,7 +82,23 @@ impl Routes {
             coordinator_address: coordinator.into(),
             coordinator: tokio::sync::Mutex::new(None),
             patience,
+            activity: Mutex::default(),
+            commands: AtomicU64::new(0),
+            clients: AtomicU64::new(0),
         })
+    }
+
+    /// The answer to `CLUSTER ACTIVITY since`.
+    pub fn report(&self, since: u64) -> Report {
+        let mut activity = self.activity.lock().unwrap();
+        activity.set("epoch", self.current().epoch);
+        activity.set("commands", self.commands.load(Ordering::Relaxed));
+        activity.set("clients", self.clients.load(Ordering::Relaxed));
+        activity.report(since)
+    }
+
+    fn note(&self, counter: &'static str) {
+        self.activity.lock().unwrap().count(counter, 1);
     }
 
     pub fn current(&self) -> Arc<View> {
@@ -87,7 +110,10 @@ impl Routes {
     fn offer(&self, view: View) {
         let mut current = self.view.write().unwrap();
         if view.epoch > current.epoch {
+            let text = format!("caught up: epoch {} → {}", current.epoch, view.epoch);
             *current = Arc::new(view);
+            drop(current);
+            self.activity.lock().unwrap().record(Kind::Change, text);
         }
     }
 
@@ -124,6 +150,22 @@ impl Routes {
     }
 }
 
+/// Tells the coordinator at `coordinator` that a router listens on `me`,
+/// for `cluster-ctl watch`.
+pub async fn announce(coordinator: &str, me: &str) -> io::Result<()> {
+    let mut client = Client::connect(coordinator).await?;
+    match client
+        .call_within(
+            Duration::from_secs(2),
+            Internal::Router(me.to_string()).to_words(),
+        )
+        .await?
+    {
+        Frame::Error(why) => Err(io::Error::other(why)),
+        _ => Ok(()),
+    }
+}
+
 /// Accepts clients on `listener` forever, routing their commands with `routes`.
 pub async fn run(listener: TcpListener, routes: Arc<Routes>) {
     net::serve(listener, routes, handle_client).await
@@ -134,6 +176,7 @@ async fn handle_client(socket: TcpStream, routes: Arc<Routes>) -> io::Result<()>
     let mut session = Session {
         routes,
         nodes: HashMap::new(),
+        connected: None,
     };
 
     while let Some(frame) = read_command(&mut connection).await? {
@@ -141,6 +184,22 @@ async fn handle_client(socket: TcpStream, routes: Arc<Routes>) -> io::Result<()>
         connection.write_frame(&reply).await?;
     }
     Ok(())
+}
+
+/// Counts a client as connected until it is dropped.
+struct Connected(Arc<Routes>);
+
+impl Connected {
+    fn new(routes: &Arc<Routes>) -> Connected {
+        routes.clients.fetch_add(1, Ordering::Relaxed);
+        Connected(routes.clone())
+    }
+}
+
+impl Drop for Connected {
+    fn drop(&mut self) {
+        self.0.clients.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// One client's connection to the router.
@@ -151,6 +210,10 @@ struct Session {
     /// Each client gets its own, so its commands reach a node in the order it
     /// sent them, and a slow command never holds up another client.
     nodes: HashMap<String, Client>,
+    /// Counts this connection as a client, from its first ordinary command.
+    /// (So `cluster-ctl watch`, which only asks `CLUSTER ACTIVITY`, isn't
+    /// counted as one.)
+    connected: Option<Connected>,
 }
 
 /// Why `forward` got no reply.
@@ -172,6 +235,20 @@ impl Failure {
 
 impl Session {
     async fn handle(&mut self, frame: Frame) -> Frame {
+        // `cluster-ctl watch` asks routers what they've been doing. Nothing
+        // else of ours is for routers, and they never forward it.
+        if internal::is_internal(&frame) {
+            return match Internal::from_frame(frame) {
+                Ok(Internal::Activity(since)) => self.routes.report(since).to_frame(),
+                Ok(_) => Frame::Error("ERR a router only answers CLUSTER ACTIVITY".into()),
+                Err(e) => e.into_frame(),
+            };
+        }
+        self.routes.commands.fetch_add(1, Ordering::Relaxed);
+        if self.connected.is_none() {
+            self.connected = Some(Connected::new(&self.routes));
+        }
+
         // Parse it here too, so bad commands are answered without bothering a
         // node, and so we know which key the command is about.
         let command = match Command::from_frame(frame.clone()) {
@@ -187,7 +264,16 @@ impl Session {
             Command::Exists { keys } => self.exists(&keys).await,
             command => {
                 let key = command.key().expect("every other command has one key");
-                self.route(key, &frame).await
+                let reply = self.route(key, &frame).await;
+                if let Frame::Error(message) = &reply {
+                    self.routes.activity.lock().unwrap().record_command(
+                        Kind::Error,
+                        command.name(),
+                        key,
+                        Some(&format!("→ {message}")),
+                    );
+                }
+                reply
             }
         }
     }
@@ -214,10 +300,13 @@ impl Session {
             let refused = match self.forward(&node, request).await {
                 Ok(reply) => match Refusal::from_frame(&reply) {
                     None => return reply,
-                    Some(Refusal::Ask(target)) => match self.ask(&target, request).await {
-                        Ok(answer) => return answer,
-                        Err(refused) => refused,
-                    },
+                    Some(Refusal::Ask(target)) => {
+                        self.routes.note("ask");
+                        match self.ask(&target, request).await {
+                            Ok(answer) => return answer,
+                            Err(refused) => refused,
+                        }
+                    }
                     Some(refusal) => {
                         self.learn_from(&node, &refusal).await;
                         reply
@@ -299,6 +388,11 @@ impl Session {
     /// (If the node is *behind* us, it will catch up soon; we just wait a
     /// little and try again.)
     async fn learn_from(&mut self, node: &str, refusal: &Refusal) {
+        self.routes.note(match refusal {
+            Refusal::Moved(_) => "moved",
+            Refusal::Ask(_) => "ask",
+            Refusal::TryAgain => "tryagain",
+        });
         if let Refusal::Moved(moved) = refusal
             && moved.epoch > self.routes.current().epoch
         {
@@ -674,6 +768,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reports_what_it_has_been_doing() {
+        let cluster = start_cluster(2).await;
+        let mut client = connect(&cluster.router).await;
+        call(&mut client, &["SET", "name", "Ada"]).await;
+        call(&mut client, &["PING"]).await;
+
+        // A second connection that only asks for activity, as
+        // `cluster-ctl watch` does, isn't counted as a client.
+        let mut watcher = connect(&cluster.router).await;
+        let reply = call(&mut watcher, &["CLUSTER", "ACTIVITY", "0"]).await;
+        let report = Report::from_frame(&reply).unwrap();
+        assert_eq!(report.counter("commands"), 2);
+        assert_eq!(report.counter("clients"), 1);
+        assert_eq!(report.counter("epoch"), 1);
+
+        // Catching up is an event.
+        cluster.routes.offer(view_of(2, &cluster.addresses));
+        let reply = call(&mut watcher, &["CLUSTER", "ACTIVITY", "0"]).await;
+        let report = Report::from_frame(&reply).unwrap();
+        assert_eq!(report.events.last().unwrap().text, "caught up: epoch 1 → 2");
+        drop(client);
+    }
+
+    #[tokio::test]
     async fn errors_are_passed_back_to_the_client() {
         let cluster = start_cluster(3).await;
         let mut client = connect(&cluster.router).await;
@@ -685,7 +803,7 @@ mod tests {
         );
         assert_eq!(
             call(&mut client, &["CLUSTER", "VIEW"]).await,
-            Frame::Error("ERR unknown command 'CLUSTER'".into())
+            Frame::Error("ERR a router only answers CLUSTER ACTIVITY".into())
         );
         // Sent back by the node.
         call(&mut client, &["SET", "name", "Ada"]).await;

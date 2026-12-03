@@ -75,6 +75,31 @@ impl Command {
         }
     }
 
+    /// The command's name, as a client would type it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Command::Ping(_) => "PING",
+            Command::Echo(_) => "ECHO",
+            Command::Get { .. } => "GET",
+            Command::Set { .. } => "SET",
+            Command::Exists { .. } => "EXISTS",
+            Command::Select { .. } => "SELECT",
+            Command::Push {
+                side: Side::Left, ..
+            } => "LPUSH",
+            Command::Push {
+                side: Side::Right, ..
+            } => "RPUSH",
+            Command::Lrange { .. } => "LRANGE",
+            Command::Llen { .. } => "LLEN",
+        }
+    }
+
+    /// Whether the command changes data.
+    pub fn writes(&self) -> bool {
+        matches!(self, Command::Set { .. } | Command::Push { .. })
+    }
+
     pub fn from_frame(frame: Frame) -> Result<Command, CommandError> {
         let words = into_words(frame)?;
         let Some((name, args)) = words.split_first() else {

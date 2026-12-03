@@ -1,8 +1,8 @@
 //! Commands our own processes send each other (never clients).
 //!
 //! They all start with the word `CLUSTER`, so a server can tell them apart
-//! from client commands. Routers never forward them: a client that sends one
-//! to a router just gets "unknown command".
+//! from client commands. Routers never forward them: a router answers
+//! `CLUSTER ACTIVITY` and `CLUSTER VIEW` itself, and refuses the rest.
 
 use crate::command::{CommandError, into_words};
 use crate::frame::Frame;
@@ -41,6 +41,14 @@ pub enum Internal {
     /// `CLUSTER IMPORT source below [key value]...`: a node handing keys to
     /// the node that is taking them over (see `migration.rs`).
     Import(Import),
+    /// `CLUSTER ACTIVITY since`: what the process has been doing, for
+    /// `cluster-ctl watch` (see `activity.rs`). Every process answers it.
+    Activity(u64),
+    /// `CLUSTER ROUTER host:port`: a router telling the coordinator it
+    /// exists, so that `cluster-ctl watch` can find it.
+    Router(String),
+    /// `CLUSTER ROUTERS`: the routers the coordinator has heard from.
+    Routers,
 }
 
 /// Whether `frame` is one of our internal commands.
@@ -62,6 +70,15 @@ impl Internal {
             (Some(b"VIEW"), []) => Ok(Internal::View),
             (Some(b"INFO"), []) => Ok(Internal::Info),
             (Some(b"STATUS"), []) => Ok(Internal::Status),
+            (Some(b"ROUTERS"), []) => Ok(Internal::Routers),
+            (Some(b"ACTIVITY"), [since]) => std::str::from_utf8(since)
+                .ok()
+                .and_then(|since| since.parse().ok())
+                .map(Internal::Activity)
+                .ok_or_else(|| CommandError::new("ERR the event number is not a number")),
+            (Some(b"ROUTER"), [router]) => String::from_utf8(router.clone())
+                .map(Internal::Router)
+                .map_err(|_| CommandError::new("ERR the router address is not text")),
             (Some(b"MIGRATE"), [epoch]) => std::str::from_utf8(epoch)
                 .ok()
                 .and_then(|epoch| epoch.parse().ok())
@@ -121,6 +138,15 @@ impl Internal {
                 words.push(b"IMPORT".to_vec());
                 words.extend(import.to_words());
             }
+            Internal::Activity(since) => {
+                words.push(b"ACTIVITY".to_vec());
+                words.push(since.to_string().into_bytes());
+            }
+            Internal::Router(router) => {
+                words.push(b"ROUTER".to_vec());
+                words.push(router.as_bytes().to_vec());
+            }
+            Internal::Routers => words.push(b"ROUTERS".to_vec()),
         }
         words
     }
@@ -187,6 +213,9 @@ mod tests {
             Internal::Begin(view),
             Internal::Migrate(2),
             Internal::Import(import),
+            Internal::Activity(42),
+            Internal::Router("r:1".into()),
+            Internal::Routers,
         ];
         for command in commands {
             let words = command.to_words();

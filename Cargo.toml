@@ -5,12 +5,15 @@ edition = "2024"
 
 [dependencies]
 # Only the parts of tokio we use: the multi-threaded runtime, TCP, buffered
-# reads and writes, timers, an async mutex, and #[tokio::main] / #[tokio::test].
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+# reads and writes, timers, an async mutex, #[tokio::main] / #[tokio::test],
+# and Ctrl-C (for `cluster-ctl watch`).
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
 # Plain-text help and errors (no colour support, which pulls in five crates).
 clap = { version = "4.6.7", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 rlimit = "0.12.0"
+# The terminal's size and the local time, for `cluster-ctl watch`.
+libc = "0.2"
 
 # Debug info is most of what a debug build writes to disk. Keep line numbers
 # for our own code (so panics and backtraces still point at the right line)

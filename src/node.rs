@@ -11,6 +11,7 @@
 //! one consistent state. The argument that this loses no writes is in
 //! `docs/migration.md`; the comments here point to its parts.
 
+use crate::activity::{Activity, Kind};
 use crate::client::Client;
 use crate::command::Command;
 use crate::db::{Budget, Db, Entry};
@@ -76,6 +77,8 @@ struct State {
     db: Db,
     /// Set from `BEGIN` until the next view is installed.
     transition: Option<Transition>,
+    /// What the node has been doing, for `cluster-ctl watch`.
+    activity: Activity,
 }
 
 /// What a node knows while the cluster moves from its view (epoch E) to
@@ -329,6 +332,7 @@ impl Node {
                 view: View::empty(),
                 db: Db::default(),
                 transition: None,
+                activity: Activity::default(),
             })),
             batch,
             unreplied: Arc::new(AtomicUsize::new(0)),
@@ -368,8 +372,35 @@ impl Node {
         };
         for key in &keys {
             if let Some(refusal) = state.refusal(&self.id, key) {
+                let (counter, then) = match &refusal {
+                    Refusal::Moved(moved) => (
+                        "moved",
+                        format!(
+                            "→ MOVED {} (epoch {})",
+                            moved.owner.as_deref().unwrap_or("nobody"),
+                            moved.epoch
+                        ),
+                    ),
+                    Refusal::Ask(node) => ("ask", format!("→ ASK {node} (already sent)")),
+                    Refusal::TryAgain => ("tryagain", "→ TRYAGAIN (not here yet)".into()),
+                };
+                state.activity.count(counter, 1);
+                state
+                    .activity
+                    .record_command(Kind::Redirect, command.name(), key, Some(&then));
                 return (refusal.to_frame(), None);
             }
+        }
+        if let Some(key) = keys.first() {
+            let kind = if command.writes() {
+                Kind::Write
+            } else {
+                Kind::Read
+            };
+            let more = (keys.len() > 1).then(|| format!("(+{} more)", keys.len() - 1));
+            let State { activity, .. } = &mut *state;
+            activity.count("served", 1);
+            activity.record_command(kind, command.name(), key, more.as_deref());
         }
 
         // Counted under the lock, so a node that has just handed over its
@@ -388,6 +419,7 @@ impl Node {
             Internal::MyId => return Frame::Bulk(self.id.as_bytes().to_vec()),
             Internal::View => return self.view().to_frame(),
             Internal::Info => return self.info().to_frame(),
+            Internal::Activity(since) => return self.lock().activity.report(since).to_frame(),
             Internal::SetView(view) => self.set_view(view),
             Internal::Begin(next) => self.begin(next),
             Internal::Import(import) => self.import(import),
@@ -397,7 +429,11 @@ impl Node {
                     Err(message) => Frame::Error(message),
                 };
             }
-            Internal::Status | Internal::AddNode(_) | Internal::RemoveNode(_) => Err(
+            Internal::Status
+            | Internal::AddNode(_)
+            | Internal::RemoveNode(_)
+            | Internal::Router(_)
+            | Internal::Routers => Err(
                 "ERR this is a storage node: send membership commands to the coordinator".into(),
             ),
         };
@@ -440,8 +476,13 @@ impl Node {
                     view.epoch
                 ));
             }
+            let epoch = view.epoch;
             state.view = view;
             state.transition = None;
+            state.activity.set("epoch", epoch);
+            state
+                .activity
+                .record(Kind::Change, format_args!("now at epoch {epoch}"));
             return Ok(());
         }
 
@@ -456,7 +497,12 @@ impl Node {
             )),
             Ordering::Equal => Ok(()),
             Ordering::Greater => {
+                let epoch = view.epoch;
                 state.view = view;
+                state.activity.set("epoch", epoch);
+                state
+                    .activity
+                    .record(Kind::Change, format_args!("now at epoch {epoch}"));
                 Ok(())
             }
         }
@@ -494,11 +540,25 @@ impl Node {
             .cloned()
             .collect();
         let destinations: BTreeSet<String> = outgoing.iter().map(|m| m.to.clone()).collect();
-        let received_below = moves
+        let received_below: HashMap<String, Cursor> = moves
             .iter()
             .filter(|stretch| stretch.to == *self.id)
             .map(|stretch| (stretch.from.clone(), Cursor::START))
             .collect();
+        let plan = if !destinations.is_empty() {
+            format!("will send keys to {}", list(&destinations))
+        } else if !received_below.is_empty() {
+            format!(
+                "will receive keys from {}",
+                list(&received_below.keys().cloned().collect::<BTreeSet<_>>())
+            )
+        } else {
+            "no keys move here".into()
+        };
+        state.activity.record(
+            Kind::Change,
+            format_args!("moving to epoch {}: {plan}", next.epoch),
+        );
         state.transition = Some(Transition {
             next,
             outgoing,
@@ -526,6 +586,7 @@ impl Node {
             view,
             db,
             transition,
+            activity,
         } = &mut *state;
         let Some(transition) = transition else {
             return Err("ERR this node isn't in a membership change".into());
@@ -556,12 +617,28 @@ impl Node {
             }
         }
 
+        let first = *received == Cursor::START;
+        let mut stored = 0;
         for (key, value) in import.entries {
             if !received.has_passed(key_position(&key)) {
                 db.insert(key, value);
+                stored += 1;
             }
         }
         *received = import.below;
+        activity.count("received", stored);
+        if first {
+            activity.record(
+                Kind::Change,
+                format_args!("receiving keys from {}", import.source),
+            );
+        }
+        if import.below == Cursor::End {
+            activity.record(
+                Kind::Change,
+                format_args!("has every key from {}", import.source),
+            );
+        }
         Ok(())
     }
 
@@ -600,9 +677,20 @@ impl Node {
         if result.is_ok() && leaving {
             self.wait_until_every_reply_is_written().await;
         }
-        if let Some(transition) = &mut self.lock().transition {
+        let mut state = self.lock();
+        if let Some(transition) = &mut state.transition {
             transition.migrating = false;
         }
+        match &result {
+            Ok(sent) => state.activity.record(
+                Kind::Change,
+                format_args!("sent all {sent} of its moving keys"),
+            ),
+            Err(why) => state
+                .activity
+                .record(Kind::Error, format_args!("sending keys failed: {why}")),
+        }
+        drop(state);
         result
     }
 
@@ -710,6 +798,16 @@ async fn send_import(
     }
 }
 
+/// `a, b and c`, for messages.
+fn list<'a>(items: impl IntoIterator<Item = &'a String>) -> String {
+    let items: Vec<&str> = items.into_iter().map(String::as_str).collect();
+    match items.as_slice() {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,6 +902,38 @@ mod tests {
             keys: vec![mine.clone(), mine],
         };
         assert_eq!(node.run(only_mine), Frame::Integer(2));
+    }
+
+    #[tokio::test]
+    async fn reports_what_it_has_been_doing() {
+        let node = Node::new(ME);
+        node.set_view(view(1, &[ME])).unwrap();
+        let theirs = key_owned_by(&view(2, &[ME, OTHER]), OTHER);
+        node.run(set("mine", "v"));
+        node.run(get("mine"));
+        node.set_view(view(2, &[ME, OTHER])).unwrap();
+        node.run(get(&theirs));
+
+        let reply = node.run_internal(Internal::Activity(0)).await;
+        let report = crate::activity::Report::from_frame(&reply).unwrap();
+        assert_eq!(report.counter("served"), 2);
+        assert_eq!(report.counter("moved"), 1);
+        assert_eq!(report.counter("epoch"), 2);
+        let texts: Vec<&str> = report.events.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "now at epoch 1",
+                "SET mine",
+                "GET mine",
+                "now at epoch 2",
+                &format!("GET {theirs} → MOVED {OTHER} (epoch 2)"),
+            ]
+        );
+        // Asking again from the last number gives nothing old.
+        let again = node.run_internal(Internal::Activity(report.last_seq)).await;
+        let again = crate::activity::Report::from_frame(&again).unwrap();
+        assert!(again.events.is_empty());
     }
 
     #[test]

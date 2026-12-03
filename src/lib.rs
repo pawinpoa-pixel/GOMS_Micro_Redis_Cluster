@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod client;
 pub mod command;
 pub mod connection;
@@ -15,3 +16,4 @@ pub mod router;
 pub mod server;
 pub mod status;
 pub mod view;
+pub mod watch;
