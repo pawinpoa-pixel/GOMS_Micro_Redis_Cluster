@@ -6,8 +6,8 @@ what order, and why no acknowledged write can be lost. add-node and
 remove-node are now built (stages 8 to 10); the details settled while
 building them are listed in
 [Settled while building](#settled-while-building), and the steps below
-name the code that carries them out. The README will take its argument from
-here.
+name the code that carries them out. The README gives a shorter version of
+the argument.
 
 ## What has to hold
 
@@ -368,9 +368,12 @@ slow link in front of a removed node showed it.
   batch. With batches of about 100 keys, that is microseconds.
 - **A key that is moving:** from the take until the import is stored (one
   round trip between two nodes), plus the router's first 1 ms pause.
-- The latency experiment (p50 and p99, for moving and non-moving keys while
-  a node is added) will measure both, and will show whether the batch size
-  or the router's pauses need tuning.
+- The latency experiment measured both while a node was added
+  ([experiments](experiments/README.md#latency-during-migration)): moving
+  keys went from 230 to 330 µs at p50 and 350 to 580 µs at p99, the cost of
+  one `ASK` hop; keys not moving, 230 to 263 µs at p50. No command needed
+  even the router's first 1 ms pause, so neither the batch size nor the
+  pauses needed tuning.
 
 ## What `cluster-ctl status` shows
 
@@ -422,7 +425,7 @@ wrong, so these are the assumptions the argument rests on:
 5. Nothing crashes. If something did, a transition could be left half done;
    the assignment doesn't ask us to handle that.
 
-## How it will be built
+## How it was built
 
 - **Stage 8 (done):** the data ordered by position, the transition state
   and the serving table on nodes, `BEGIN` / `MIGRATE` / `IMPORT`, `ASK` and
@@ -442,3 +445,5 @@ wrong, so these are the assumptions the argument rests on:
   [experiments](experiments/README.md).
 - **Stage 14 (done):** the latency-during-migration and router-overhead
   experiments, run by `docs/experiments/live.sh`.
+- **Stage 15 (done):** the final README, and a last check of everything
+  from a fresh build.
